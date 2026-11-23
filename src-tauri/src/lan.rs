@@ -71,15 +71,16 @@ pub fn call_remote_host(
         .next()
         .ok_or_else(|| format!("Could not resolve Host Server address '{}'.", target))?;
 
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|e| {
-        format!(
-            "Cannot connect to QBSI Host Server at {} ({}). Ensure the Host PC is running QBSI in Host/Server Mode or click 'Auto-Find Host'.",
-            target, e
-        )
-    })?;
+    let mut stream =
+        TcpStream::connect_timeout(&addr, Duration::from_millis(1200)).map_err(|e| {
+            format!(
+                "Cannot connect to QBSI Host Server at {} ({}). Ensure the Host PC is running QBSI in Host/Server Mode or click 'Auto-Find Host'.",
+                target, e
+            )
+        })?;
 
     let _ = stream.set_read_timeout(Some(Duration::from_secs(timeout_secs)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     let req = LanRpcRequest {
         method: method.to_string(),
@@ -113,50 +114,58 @@ pub fn call_remote_host(
     }
 }
 
-/// Automatically discovers an active QBSI Host Server on the local network:
-/// 1. Broadcasts a fast UDP discovery packet on `port + 1` (and default 8788).
-/// 2. If UDP broadcast is filtered by the router, falls back to a fast parallel TCP scan
-///    across the local `/24` subnet on `port`.
-pub fn discover_host_on_lan(preferred_port: u16) -> Result<DiscoveredHostInfo, String> {
+/// Fast UDP-only broadcast check (~300ms) used for automatic silent failover without scanning 254 IPs.
+pub fn discover_host_via_udp_fast(preferred_port: u16) -> Option<DiscoveredHostInfo> {
     let tcp_port = if preferred_port == 0 { 8787 } else { preferred_port };
     let udp_port = tcp_port.saturating_add(1);
     let local_ip = detect_local_lan_ip();
 
-    // 1. Try fast UDP Broadcast Discovery (~300ms)
-    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-        let _ = sock.set_broadcast(true);
-        let _ = sock.set_read_timeout(Some(Duration::from_millis(450)));
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    let _ = sock.set_broadcast(true);
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(300)));
 
-        let mut broadcast_targets = vec![format!("255.255.255.255:{}", udp_port)];
-        let parts: Vec<&str> = local_ip.split('.').collect();
-        if parts.len() == 4 {
-            broadcast_targets.push(format!("{}.{}.{}.255:{}", parts[0], parts[1], parts[2], udp_port));
-        }
+    let mut broadcast_targets = vec![format!("255.255.255.255:{}", udp_port)];
+    let parts: Vec<&str> = local_ip.split('.').collect();
+    if parts.len() == 4 {
+        broadcast_targets.push(format!(
+            "{}.{}.{}.255:{}",
+            parts[0], parts[1], parts[2], udp_port
+        ));
+    }
 
-        for bcast in &broadcast_targets {
-            let _ = sock.send_to(DISCOVERY_MAGIC_REQ.as_bytes(), bcast);
-        }
+    for bcast in &broadcast_targets {
+        let _ = sock.send_to(DISCOVERY_MAGIC_REQ.as_bytes(), bcast);
+    }
 
-        let mut buf = [0u8; 1024];
-        if let Ok((len, peer_addr)) = sock.recv_from(&mut buf) {
-            if let Ok(text) = std::str::from_utf8(&buf[..len]) {
-                if let Ok(mut info) = serde_json::from_str::<DiscoveredHostInfo>(text.trim()) {
-                    if info.host_ip.is_empty() || info.host_ip == "127.0.0.1" {
-                        info.host_ip = peer_addr.ip().to_string();
-                    }
-                    return Ok(info);
+    let mut buf = [0u8; 1024];
+    if let Ok((len, peer_addr)) = sock.recv_from(&mut buf) {
+        if let Ok(text) = std::str::from_utf8(&buf[..len]) {
+            if let Ok(mut info) = serde_json::from_str::<DiscoveredHostInfo>(text.trim()) {
+                if info.host_ip.is_empty() || info.host_ip == "127.0.0.1" {
+                    info.host_ip = peer_addr.ip().to_string();
                 }
+                return Some(info);
             }
         }
     }
+    None
+}
 
-    // 2. Fallback: Parallel TCP Subnet Scan across x.x.x.1..254 on `tcp_port`
+/// Full LAN Discovery (invoked when the user clicks "Auto-Find Host"):
+/// 1. Tries fast UDP broadcast discovery (~300ms).
+/// 2. Falls back to a parallel TCP `/24` subnet scan on `port`.
+pub fn discover_host_on_lan(preferred_port: u16) -> Result<DiscoveredHostInfo, String> {
+    let tcp_port = if preferred_port == 0 { 8787 } else { preferred_port };
+    if let Some(info) = discover_host_via_udp_fast(tcp_port) {
+        return Ok(info);
+    }
+
+    let local_ip = detect_local_lan_ip();
     let parts: Vec<&str> = local_ip.split('.').collect();
     if parts.len() == 4 {
         let prefix = format!("{}.{}.{}", parts[0], parts[1], parts[2]);
         let (tx, rx) = mpsc::channel::<DiscoveredHostInfo>();
 
-        // Scan in 4 waves of ~64 hosts so we don't spawn too many threads at once
         for chunk_start in (1..=254u16).step_by(64) {
             let chunk_end = (chunk_start + 63).min(254);
             let mut handles = Vec::new();
@@ -168,7 +177,7 @@ pub fn discover_host_on_lan(preferred_port: u16) -> Result<DiscoveredHostInfo, S
                     let target = format!("{}:{}", candidate_ip, tcp_port);
                     if let Ok(mut addrs) = target.to_socket_addrs() {
                         if let Some(addr) = addrs.next() {
-                            if TcpStream::connect_timeout(&addr, Duration::from_millis(220)).is_ok()
+                            if TcpStream::connect_timeout(&addr, Duration::from_millis(180)).is_ok()
                             {
                                 if let Ok(val) = call_remote_host(
                                     &candidate_ip,
@@ -200,7 +209,6 @@ pub fn discover_host_on_lan(preferred_port: u16) -> Result<DiscoveredHostInfo, S
                 }));
             }
 
-            // Check if any host in this wave responded
             for h in handles {
                 let _ = h.join();
             }
@@ -255,6 +263,8 @@ pub fn ensure_lan_server_running(state: Arc<AppState>, port: u16) {
             let udp_port = port.saturating_add(1);
             let udp_bind = format!("0.0.0.0:{}", udp_port);
             if let Ok(udp_sock) = UdpSocket::bind(&udp_bind) {
+                // Set a 2-second read timeout so the loop periodically checks active_server_port
+                let _ = udp_sock.set_read_timeout(Some(Duration::from_secs(2)));
                 let state_udp = Arc::clone(&state);
                 thread::spawn(move || {
                     let mut buf = [0u8; 512];

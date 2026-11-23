@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub struct AppState {
@@ -17,6 +18,7 @@ pub struct AppState {
     pub db_mutex: Mutex<()>,
     pub qb_mutex: Mutex<()>,
     pub active_server_port: Mutex<u16>,
+    pub last_host_fail_ms: AtomicI64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -852,180 +854,225 @@ fn call_remote_with_autofind(
     params: serde_json::Value,
     timeout_secs: u64,
 ) -> Result<(serde_json::Value, String, u16), String> {
+    let now_ms = Local::now().timestamp_millis();
+    let last_fail = state.last_host_fail_ms.load(Ordering::Relaxed);
+    if last_fail > 0 && (now_ms - last_fail) < 3500 {
+        return Err(format!(
+            "Host Server at {}:{} is temporarily unreachable.",
+            host, port
+        ));
+    }
+
     match lan::call_remote_host(host, port, method, params.clone(), timeout_secs) {
-        Ok(val) => Ok((val, host.to_string(), port)),
+        Ok(val) => {
+            state.last_host_fail_ms.store(0, Ordering::Relaxed);
+            Ok((val, host.to_string(), port))
+        }
         Err(first_err) => {
-            // Host IP may have changed on the router (DHCP). Attempt automatic LAN discovery:
-            if let Ok(found) = lan::discover_host_on_lan(port) {
+            // Host IP may have changed on the router (DHCP). Attempt fast UDP LAN discovery (~300ms):
+            if let Some(found) = lan::discover_host_via_udp_fast(port) {
                 persist_discovered_host(state, &found);
-                let retry_val = lan::call_remote_host(
+                if let Ok(retry_val) = lan::call_remote_host(
                     &found.host_ip,
                     found.port,
                     method,
                     params,
                     timeout_secs,
-                )?;
-                Ok((retry_val, found.host_ip, found.port))
-            } else {
-                Err(first_err)
+                ) {
+                    state.last_host_fail_ms.store(0, Ordering::Relaxed);
+                    return Ok((retry_val, found.host_ip, found.port));
+                }
             }
+            state
+                .last_host_fail_ms
+                .store(Local::now().timestamp_millis(), Ordering::Relaxed);
+            Err(first_err)
         }
     }
 }
 
 // ============================================================================
-// Tauri Commands (Automatically route to Local or Remote Host based on Mode)
+// Tauri Commands (All async on background pool so UI thread never blocks)
 // ============================================================================
 
 #[tauri::command]
-fn get_client_config(
+async fn get_client_config(
     state: tauri::State<'_, Arc<AppState>>,
     client: String,
 ) -> Result<ClientConfigResponse, String> {
-    let local_cfg = execute_get_client_config_local(&state, client.clone())?;
-    let (mode, host, port) = read_network_settings(&state);
-    if mode == "client" {
-        // First push any local offline series floor to Host Server so Host never falls behind
-        if local_cfg.series_number > 1 {
-            let _ = call_remote_with_autofind(
-                &state,
+    let state_arc = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let local_cfg = execute_get_client_config_local(&state_arc, client.clone())?;
+        let (mode, host, port) = read_network_settings(&state_arc);
+        if mode == "client" {
+            if local_cfg.series_number > 1 {
+                let _ = call_remote_with_autofind(
+                    &state_arc,
+                    &host,
+                    port,
+                    "sync_series_floor",
+                    json!({ "client": client, "minSeries": local_cfg.series_number }),
+                    4,
+                );
+            }
+
+            if let Ok((val, active_host, active_port)) = call_remote_with_autofind(
+                &state_arc,
                 &host,
                 port,
-                "sync_series_floor",
-                json!({ "client": client, "minSeries": local_cfg.series_number }),
-                5,
-            );
-        }
-
-        if let Ok((val, active_host, active_port)) = call_remote_with_autofind(
-            &state,
-            &host,
-            port,
-            "get_client_config",
-            json!({ "client": client }),
-            8,
-        ) {
-            if let Ok(mut cfg) = serde_json::from_value::<ClientConfigResponse>(val) {
-                let _ = execute_update_series_local(&state, client.clone(), cfg.series_number);
-                cfg.db_status.accdb_path =
-                    format!("Connected to Host Server ({}:{})", active_host, active_port);
-                return Ok(cfg);
+                "get_client_config",
+                json!({ "client": client }),
+                6,
+            ) {
+                if let Ok(mut cfg) = serde_json::from_value::<ClientConfigResponse>(val) {
+                    let _ =
+                        execute_update_series_local(&state_arc, client.clone(), cfg.series_number);
+                    cfg.db_status.accdb_path =
+                        format!("Connected to Host Server ({}:{})", active_host, active_port);
+                    return Ok(cfg);
+                }
             }
+            let mut fallback = local_cfg;
+            fallback.db_status.accdb_path =
+                format!("Host Server Offline ({}:{}) — Local Fallback Active", host, port);
+            return Ok(fallback);
         }
-        // Fallback to local cached config if Host Server is temporarily offline
-        let mut fallback = local_cfg;
-        fallback.db_status.accdb_path =
-            format!("Host Server Offline ({}:{}) — Local Fallback Active", host, port);
-        return Ok(fallback);
-    }
-    Ok(local_cfg)
+        Ok(local_cfg)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn update_series_number(
+async fn update_series_number(
     state: tauri::State<'_, Arc<AppState>>,
     client: String,
     series_number: i32,
 ) -> Result<(), String> {
-    let _ = execute_update_series_local(&state, client.clone(), series_number);
-    let (mode, host, port) = read_network_settings(&state);
-    if mode == "client" {
-        let _ = call_remote_with_autofind(
-            &state,
-            &host,
-            port,
-            "update_series_number",
-            json!({ "client": client, "seriesNumber": series_number }),
-            10,
-        );
-    }
-    Ok(())
+    let state_arc = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = execute_update_series_local(&state_arc, client.clone(), series_number);
+        let (mode, host, port) = read_network_settings(&state_arc);
+        if mode == "client" {
+            let _ = call_remote_with_autofind(
+                &state_arc,
+                &host,
+                port,
+                "update_series_number",
+                json!({ "client": client, "seriesNumber": series_number }),
+                8,
+            );
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn increment_series_number(
+async fn increment_series_number(
     state: tauri::State<'_, Arc<AppState>>,
     client: String,
 ) -> Result<i32, String> {
-    let (mode, host, port) = read_network_settings(&state);
-    if mode == "client" {
-        if let Ok((val, _, _)) = call_remote_with_autofind(
-            &state,
-            &host,
-            port,
-            "increment_series_number",
-            json!({ "client": client }),
-            10,
-        ) {
-            let next = val.as_i64().unwrap_or(1) as i32;
-            let _ = execute_update_series_local(&state, client, next);
-            return Ok(next);
+    let state_arc = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (mode, host, port) = read_network_settings(&state_arc);
+        if mode == "client" {
+            if let Ok((val, _, _)) = call_remote_with_autofind(
+                &state_arc,
+                &host,
+                port,
+                "increment_series_number",
+                json!({ "client": client }),
+                8,
+            ) {
+                let next = val.as_i64().unwrap_or(1) as i32;
+                let _ = execute_update_series_local(&state_arc, client, next);
+                return Ok(next);
+            }
         }
-    }
-    execute_increment_series_local(&state, client)
+        execute_increment_series_local(&state_arc, client)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn update_ac_no_and_date(
+async fn update_ac_no_and_date(
     state: tauri::State<'_, Arc<AppState>>,
     client: String,
     ac_no: String,
     date_issued: String,
 ) -> Result<(), String> {
-    let (mode, host, port) = read_network_settings(&state);
-    if mode == "client" {
-        call_remote_with_autofind(
-            &state,
-            &host,
-            port,
-            "update_ac_no_and_date",
-            json!({ "client": client, "acNo": ac_no, "dateIssued": date_issued }),
-            10,
-        )?;
-        return Ok(());
-    }
-    execute_update_ac_no_local(&state, client, ac_no, date_issued)
+    let state_arc = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (mode, host, port) = read_network_settings(&state_arc);
+        if mode == "client" {
+            call_remote_with_autofind(
+                &state_arc,
+                &host,
+                port,
+                "update_ac_no_and_date",
+                json!({ "client": client, "acNo": ac_no, "dateIssued": date_issued }),
+                8,
+            )?;
+            return Ok(());
+        }
+        execute_update_ac_no_local(&state_arc, client, ac_no, date_issued)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn update_signatory(
+async fn update_signatory(
     state: tauri::State<'_, Arc<AppState>>,
     client: String,
     signatory: SignatoryData,
 ) -> Result<(), String> {
-    let (mode, host, port) = read_network_settings(&state);
-    if mode == "client" {
-        call_remote_with_autofind(
-            &state,
-            &host,
-            port,
-            "update_signatory",
-            json!({ "client": client, "signatory": signatory }),
-            10,
-        )?;
-        return Ok(());
-    }
-    execute_update_signatory_local(&state, client, signatory)
+    let state_arc = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (mode, host, port) = read_network_settings(&state_arc);
+        if mode == "client" {
+            call_remote_with_autofind(
+                &state_arc,
+                &host,
+                port,
+                "update_signatory",
+                json!({ "client": client, "signatory": signatory }),
+                8,
+            )?;
+            return Ok(());
+        }
+        execute_update_signatory_local(&state_arc, client, signatory)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn save_history_dr(
+async fn save_history_dr(
     state: tauri::State<'_, Arc<AppState>>,
     details: HistoryDRDetails,
 ) -> Result<(), String> {
-    let (mode, host, port) = read_network_settings(&state);
-    if mode == "client" {
-        call_remote_with_autofind(
-            &state,
-            &host,
-            port,
-            "save_history_dr",
-            json!({ "details": details }),
-            10,
-        )?;
-        return Ok(());
-    }
-    execute_save_history_dr_local(&state, details)
+    let state_arc = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (mode, host, port) = read_network_settings(&state_arc);
+        if mode == "client" {
+            call_remote_with_autofind(
+                &state_arc,
+                &host,
+                port,
+                "save_history_dr",
+                json!({ "details": details }),
+                8,
+            )?;
+            return Ok(());
+        }
+        execute_save_history_dr_local(&state_arc, details)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1104,55 +1151,64 @@ async fn reset_qb_permission(state: tauri::State<'_, Arc<AppState>>) -> Result<S
 }
 
 #[tauri::command]
-fn get_app_deployment_config(
+async fn get_app_deployment_config(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<AppDeploymentConfig, String> {
-    let mut cfg = execute_get_deployment_local(&state)?;
-    if cfg.network_mode == "client" {
-        // Attempt to sync enabled_clients & default_client from the Host Server (with auto-discovery fallback)
-        if let Ok((remote_val, active_host, active_port)) = call_remote_with_autofind(
-            &state,
-            &cfg.server_host,
-            cfg.server_port,
-            "get_deployment",
-            json!({}),
-            3,
-        ) {
-            cfg.server_host = active_host;
-            cfg.server_port = active_port;
-            if let Ok(remote_cfg) = serde_json::from_value::<AppDeploymentConfig>(remote_val) {
-                if !remote_cfg.enabled_clients.is_empty() {
-                    cfg.enabled_clients = remote_cfg.enabled_clients;
-                    cfg.default_client = remote_cfg.default_client;
+    let state_arc = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut cfg = execute_get_deployment_local(&state_arc)?;
+        if cfg.network_mode == "client" {
+            if let Ok((remote_val, active_host, active_port)) = call_remote_with_autofind(
+                &state_arc,
+                &cfg.server_host,
+                cfg.server_port,
+                "get_deployment",
+                json!({}),
+                3,
+            ) {
+                cfg.server_host = active_host;
+                cfg.server_port = active_port;
+                if let Ok(remote_cfg) = serde_json::from_value::<AppDeploymentConfig>(remote_val) {
+                    if !remote_cfg.enabled_clients.is_empty() {
+                        cfg.enabled_clients = remote_cfg.enabled_clients;
+                        cfg.default_client = remote_cfg.default_client;
+                    }
                 }
             }
         }
-    }
-    Ok(cfg)
+        Ok(cfg)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn verify_programmer_passcode(
+async fn verify_programmer_passcode(
     state: tauri::State<'_, Arc<AppState>>,
     passcode: String,
 ) -> Result<bool, String> {
-    let _guard = state.db_mutex.lock().map_err(|e| e.to_string())?;
-    let conn = Connection::open(&state.sqlite_path).map_err(|e| e.to_string())?;
+    let state_arc = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = state_arc.db_mutex.lock().map_err(|e| e.to_string())?;
+        let conn = Connection::open(&state_arc.sqlite_path).map_err(|e| e.to_string())?;
 
-    let saved: String = conn
-        .query_row(
-            "SELECT Value FROM ProgrammerConfig WHERE Key = 'passcode'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or_else(|_| "admin1234".to_string());
+        let saved: String = conn
+            .query_row(
+                "SELECT Value FROM ProgrammerConfig WHERE Key = 'passcode'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|_| "admin1234".to_string());
 
-    Ok(passcode == saved)
+        Ok(passcode == saved)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn save_app_deployment_config(
+async fn save_app_deployment_config(
     state: tauri::State<'_, Arc<AppState>>,
     passcode: String,
     enabled_clients: Vec<String>,
@@ -1162,133 +1218,138 @@ fn save_app_deployment_config(
     server_port: u16,
     new_passcode: Option<String>,
 ) -> Result<AppDeploymentConfig, String> {
-    if enabled_clients.is_empty() {
-        return Err("At least one client must remain enabled.".to_string());
-    }
-
-    let valid_mode = match network_mode.as_str() {
-        "host" | "client" | "standalone" => network_mode.clone(),
-        _ => "host".to_string(),
-    };
-    let clean_host = if server_host.trim().is_empty() {
-        "127.0.0.1".to_string()
-    } else {
-        server_host.trim().to_string()
-    };
-    let clean_port = if server_port == 0 { 8787 } else { server_port };
-
-    let mut final_enabled = enabled_clients;
-    let mut final_default = default_client;
-
-    {
-        let _guard = state.db_mutex.lock().map_err(|e| e.to_string())?;
-        let conn = Connection::open(&state.sqlite_path).map_err(|e| e.to_string())?;
-
-        let saved_passcode: String = conn
-            .query_row(
-                "SELECT Value FROM ProgrammerConfig WHERE Key = 'passcode'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or_else(|_| "admin1234".to_string());
-
-        if passcode != saved_passcode {
-            return Err("Invalid programmer passcode.".to_string());
+    let state_arc = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        if enabled_clients.is_empty() {
+            return Err("At least one client must remain enabled.".to_string());
         }
 
-        if !final_enabled.contains(&final_default) {
-            final_default = final_enabled[0].clone();
-        }
+        let valid_mode = match network_mode.as_str() {
+            "host" | "client" | "standalone" => network_mode.clone(),
+            _ => "host".to_string(),
+        };
+        let clean_host = if server_host.trim().is_empty() {
+            "127.0.0.1".to_string()
+        } else {
+            server_host.trim().to_string()
+        };
+        let clean_port = if server_port == 0 { 8787 } else { server_port };
 
-        let enabled_json = serde_json::to_string(&final_enabled).map_err(|e| e.to_string())?;
+        let mut final_enabled = enabled_clients;
+        let mut final_default = default_client;
 
-        conn.execute(
-            "INSERT OR REPLACE INTO ProgrammerConfig (Key, Value) VALUES ('enabled_clients', ?1)",
-            params![enabled_json],
-        )
-        .map_err(|e| e.to_string())?;
-
-        conn.execute(
-            "INSERT OR REPLACE INTO ProgrammerConfig (Key, Value) VALUES ('default_client', ?1)",
-            params![final_default],
-        )
-        .map_err(|e| e.to_string())?;
-
-        conn.execute(
-            "INSERT OR REPLACE INTO ProgrammerConfig (Key, Value) VALUES ('network_mode', ?1)",
-            params![valid_mode],
-        )
-        .map_err(|e| e.to_string())?;
-
-        conn.execute(
-            "INSERT OR REPLACE INTO ProgrammerConfig (Key, Value) VALUES ('server_host', ?1)",
-            params![clean_host],
-        )
-        .map_err(|e| e.to_string())?;
-
-        conn.execute(
-            "INSERT OR REPLACE INTO ProgrammerConfig (Key, Value) VALUES ('server_port', ?1)",
-            params![clean_port.to_string()],
-        )
-        .map_err(|e| e.to_string())?;
-
-        if let Some(np) = new_passcode {
-            let trimmed = np.trim();
-            if !trimmed.is_empty() {
-                conn.execute(
-                    "INSERT OR REPLACE INTO ProgrammerConfig (Key, Value) VALUES ('passcode', ?1)",
-                    params![trimmed],
-                )
-                .map_err(|e| e.to_string())?;
-            }
-        }
-    }
-
-    if valid_mode == "host" {
-        lan::ensure_lan_server_running(Arc::clone(&state), clean_port);
-    } else if valid_mode == "client" {
-        // Stop local listener if switching out of host mode
-        if let Ok(mut p) = state.active_server_port.lock() {
-            *p = 0;
-        }
-        // Pull enabled_clients from Host Server if reachable
-        if let Ok(remote_val) =
-            lan::call_remote_host(&clean_host, clean_port, "get_deployment", json!({}), 4)
         {
-            if let Ok(remote_cfg) = serde_json::from_value::<AppDeploymentConfig>(remote_val) {
-                if !remote_cfg.enabled_clients.is_empty() {
-                    final_enabled = remote_cfg.enabled_clients;
-                    final_default = remote_cfg.default_client;
+            let _guard = state_arc.db_mutex.lock().map_err(|e| e.to_string())?;
+            let conn = Connection::open(&state_arc.sqlite_path).map_err(|e| e.to_string())?;
+
+            let saved_passcode: String = conn
+                .query_row(
+                    "SELECT Value FROM ProgrammerConfig WHERE Key = 'passcode'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or_else(|_| "admin1234".to_string());
+
+            if passcode != saved_passcode {
+                return Err("Invalid programmer passcode.".to_string());
+            }
+
+            if !final_enabled.contains(&final_default) {
+                final_default = final_enabled[0].clone();
+            }
+
+            let enabled_json = serde_json::to_string(&final_enabled).map_err(|e| e.to_string())?;
+
+            conn.execute(
+                "INSERT OR REPLACE INTO ProgrammerConfig (Key, Value) VALUES ('enabled_clients', ?1)",
+                params![enabled_json],
+            )
+            .map_err(|e| e.to_string())?;
+
+            conn.execute(
+                "INSERT OR REPLACE INTO ProgrammerConfig (Key, Value) VALUES ('default_client', ?1)",
+                params![final_default],
+            )
+            .map_err(|e| e.to_string())?;
+
+            conn.execute(
+                "INSERT OR REPLACE INTO ProgrammerConfig (Key, Value) VALUES ('network_mode', ?1)",
+                params![valid_mode],
+            )
+            .map_err(|e| e.to_string())?;
+
+            conn.execute(
+                "INSERT OR REPLACE INTO ProgrammerConfig (Key, Value) VALUES ('server_host', ?1)",
+                params![clean_host],
+            )
+            .map_err(|e| e.to_string())?;
+
+            conn.execute(
+                "INSERT OR REPLACE INTO ProgrammerConfig (Key, Value) VALUES ('server_port', ?1)",
+                params![clean_port.to_string()],
+            )
+            .map_err(|e| e.to_string())?;
+
+            if let Some(np) = new_passcode {
+                let trimmed = np.trim();
+                if !trimmed.is_empty() {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO ProgrammerConfig (Key, Value) VALUES ('passcode', ?1)",
+                        params![trimmed],
+                    )
+                    .map_err(|e| e.to_string())?;
                 }
             }
         }
-    } else if let Ok(mut p) = state.active_server_port.lock() {
-        *p = 0;
-    }
 
-    log_to_file(
-        &state.appdata_dir,
-        "app_log.txt",
-        &format!(
-            "Programmer updated mode={}, host={}:{}, enabled_clients={:?}, default_client={}",
-            valid_mode, clean_host, clean_port, final_enabled, final_default
-        ),
-    );
+        state_arc.last_host_fail_ms.store(0, Ordering::Relaxed);
 
-    Ok(AppDeploymentConfig {
-        enabled_clients: final_enabled,
-        default_client: final_default,
-        network_mode: valid_mode,
-        server_host: clean_host,
-        server_port: clean_port,
-        local_ip: lan::detect_local_lan_ip(),
+        if valid_mode == "host" {
+            lan::ensure_lan_server_running(Arc::clone(&state_arc), clean_port);
+        } else if valid_mode == "client" {
+            if let Ok(mut p) = state_arc.active_server_port.lock() {
+                *p = 0;
+            }
+            if let Ok(remote_val) =
+                lan::call_remote_host(&clean_host, clean_port, "get_deployment", json!({}), 3)
+            {
+                if let Ok(remote_cfg) = serde_json::from_value::<AppDeploymentConfig>(remote_val) {
+                    if !remote_cfg.enabled_clients.is_empty() {
+                        final_enabled = remote_cfg.enabled_clients;
+                        final_default = remote_cfg.default_client;
+                    }
+                }
+            }
+        } else if let Ok(mut p) = state_arc.active_server_port.lock() {
+            *p = 0;
+        }
+
+        log_to_file(
+            &state_arc.appdata_dir,
+            "app_log.txt",
+            &format!(
+                "Programmer updated mode={}, host={}:{}, enabled_clients={:?}, default_client={}",
+                valid_mode, clean_host, clean_port, final_enabled, final_default
+            ),
+        );
+
+        Ok(AppDeploymentConfig {
+            enabled_clients: final_enabled,
+            default_client: final_default,
+            network_mode: valid_mode,
+            server_host: clean_host,
+            server_port: clean_port,
+            local_ip: lan::detect_local_lan_ip(),
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 async fn test_lan_connection(server_host: String, server_port: u16) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let val = lan::call_remote_host(&server_host, server_port, "ping", json!({}), 4)?;
+        let val = lan::call_remote_host(&server_host, server_port, "ping", json!({}), 3)?;
         let default_client = val
             .get("defaultClient")
             .and_then(|v| v.as_str())
@@ -1313,6 +1374,7 @@ async fn auto_find_lan_host(
     let state_arc = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
         let found = lan::discover_host_on_lan(preferred_port)?;
+        state_arc.last_host_fail_ms.store(0, Ordering::Relaxed);
         if save_for_client {
             persist_discovered_host(&state_arc, &found);
         }
@@ -1323,47 +1385,57 @@ async fn auto_find_lan_host(
 }
 
 #[tauri::command]
-fn get_layout_offsets(
+async fn get_layout_offsets(
     state: tauri::State<'_, Arc<AppState>>,
     layout_key: String,
 ) -> Result<String, String> {
-    let (mode, host, port) = read_network_settings(&state);
-    if mode == "client" {
-        if let Ok((val, _, _)) = call_remote_with_autofind(
-            &state,
-            &host,
-            port,
-            "get_layout_offsets",
-            json!({ "layoutKey": layout_key }),
-            5,
-        ) {
-            if let Some(s) = val.as_str() {
-                return Ok(s.to_string());
+    let state_arc = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (mode, host, port) = read_network_settings(&state_arc);
+        if mode == "client" {
+            if let Ok((val, _, _)) = call_remote_with_autofind(
+                &state_arc,
+                &host,
+                port,
+                "get_layout_offsets",
+                json!({ "layoutKey": layout_key }),
+                4,
+            ) {
+                if let Some(s) = val.as_str() {
+                    return Ok(s.to_string());
+                }
             }
         }
-    }
-    execute_get_layout_offsets_local(&state, layout_key)
+        execute_get_layout_offsets_local(&state_arc, layout_key)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn save_layout_offsets(
+async fn save_layout_offsets(
     state: tauri::State<'_, Arc<AppState>>,
     layout_key: String,
     offsets_json: String,
 ) -> Result<(), String> {
-    let (mode, host, port) = read_network_settings(&state);
-    if mode == "client" {
-        call_remote_with_autofind(
-            &state,
-            &host,
-            port,
-            "save_layout_offsets",
-            json!({ "layoutKey": layout_key, "offsetsJson": offsets_json }),
-            10,
-        )?;
-        return Ok(());
-    }
-    execute_save_layout_offsets_local(&state, layout_key, offsets_json)
+    let state_arc = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (mode, host, port) = read_network_settings(&state_arc);
+        if mode == "client" {
+            call_remote_with_autofind(
+                &state_arc,
+                &host,
+                port,
+                "save_layout_offsets",
+                json!({ "layoutKey": layout_key, "offsetsJson": offsets_json }),
+                8,
+            )?;
+            return Ok(());
+        }
+        execute_save_layout_offsets_local(&state_arc, layout_key, offsets_json)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1385,6 +1457,7 @@ pub fn run() {
         db_mutex: Mutex::new(()),
         qb_mutex: Mutex::new(()),
         active_server_port: Mutex::new(0),
+        last_host_fail_ms: AtomicI64::new(0),
     });
 
     // Start LAN TCP Host Server if configured in "host" mode
