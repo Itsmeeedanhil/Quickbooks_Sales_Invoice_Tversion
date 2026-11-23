@@ -3,8 +3,9 @@ use crate::{
     execute_get_layout_offsets_local, execute_increment_series_local,
     execute_reset_qb_permission_local, execute_save_history_dr_local,
     execute_save_layout_offsets_local, execute_search_document_local,
-    execute_update_ac_no_local, execute_update_series_local, execute_update_signatory_local,
-    AppDeploymentConfig, AppState, HistoryDRDetails, SignatoryData,
+    execute_sync_series_floor_local, execute_update_ac_no_local, execute_update_series_local,
+    execute_update_signatory_local, AppDeploymentConfig, AppState, HistoryDRDetails,
+    SignatoryData,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -385,6 +386,20 @@ fn dispatch_rpc_request(state: &AppState, req: LanRpcRequest) -> LanRpcResponse 
                 .unwrap_or("Enclosure")
                 .to_string();
             execute_increment_series_local(state, client).map(|next| json!(next))
+        }
+        "sync_series_floor" => {
+            let client = req
+                .params
+                .get("client")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Enclosure")
+                .to_string();
+            let min_series = req
+                .params
+                .get("minSeries")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(1) as i32;
+            execute_sync_series_floor_local(state, client, min_series).map(|max_val| json!(max_val))
         }
         "update_ac_no_and_date" => {
             let client = req

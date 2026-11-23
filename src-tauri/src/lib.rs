@@ -530,6 +530,31 @@ pub(crate) fn execute_increment_series_local(
     Ok(next)
 }
 
+pub(crate) fn execute_sync_series_floor_local(
+    state: &AppState,
+    client: String,
+    min_series: i32,
+) -> Result<i32, String> {
+    let _guard = state.db_mutex.lock().map_err(|e| e.to_string())?;
+    let conn = Connection::open(&state.sqlite_path).map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT INTO SeriesNumber (Client, Series) VALUES (?1, ?2)
+         ON CONFLICT(Client) DO UPDATE SET Series = CASE WHEN Series < ?2 THEN ?2 ELSE Series END",
+        params![client, min_series],
+    )
+    .map_err(|e| e.to_string())?;
+
+    let authoritative: i32 = conn
+        .query_row(
+            "SELECT Series FROM SeriesNumber WHERE Client = ?1",
+            params![client],
+            |r| r.get(0),
+        )
+        .unwrap_or(min_series);
+
+    Ok(authoritative)
+}
+
 pub(crate) fn execute_update_ac_no_local(
     state: &AppState,
     client: String,
@@ -857,23 +882,43 @@ fn get_client_config(
     state: tauri::State<'_, Arc<AppState>>,
     client: String,
 ) -> Result<ClientConfigResponse, String> {
+    let local_cfg = execute_get_client_config_local(&state, client.clone())?;
     let (mode, host, port) = read_network_settings(&state);
     if mode == "client" {
-        let (val, active_host, active_port) = call_remote_with_autofind(
+        // First push any local offline series floor to Host Server so Host never falls behind
+        if local_cfg.series_number > 1 {
+            let _ = call_remote_with_autofind(
+                &state,
+                &host,
+                port,
+                "sync_series_floor",
+                json!({ "client": client, "minSeries": local_cfg.series_number }),
+                5,
+            );
+        }
+
+        if let Ok((val, active_host, active_port)) = call_remote_with_autofind(
             &state,
             &host,
             port,
             "get_client_config",
             json!({ "client": client }),
-            10,
-        )?;
-        let mut cfg: ClientConfigResponse =
-            serde_json::from_value(val).map_err(|e| e.to_string())?;
-        cfg.db_status.accdb_path =
-            format!("Connected to Host Server ({}:{})", active_host, active_port);
-        return Ok(cfg);
+            8,
+        ) {
+            if let Ok(mut cfg) = serde_json::from_value::<ClientConfigResponse>(val) {
+                let _ = execute_update_series_local(&state, client.clone(), cfg.series_number);
+                cfg.db_status.accdb_path =
+                    format!("Connected to Host Server ({}:{})", active_host, active_port);
+                return Ok(cfg);
+            }
+        }
+        // Fallback to local cached config if Host Server is temporarily offline
+        let mut fallback = local_cfg;
+        fallback.db_status.accdb_path =
+            format!("Host Server Offline ({}:{}) — Local Fallback Active", host, port);
+        return Ok(fallback);
     }
-    execute_get_client_config_local(&state, client)
+    Ok(local_cfg)
 }
 
 #[tauri::command]
@@ -882,19 +927,19 @@ fn update_series_number(
     client: String,
     series_number: i32,
 ) -> Result<(), String> {
+    let _ = execute_update_series_local(&state, client.clone(), series_number);
     let (mode, host, port) = read_network_settings(&state);
     if mode == "client" {
-        call_remote_with_autofind(
+        let _ = call_remote_with_autofind(
             &state,
             &host,
             port,
             "update_series_number",
             json!({ "client": client, "seriesNumber": series_number }),
             10,
-        )?;
-        return Ok(());
+        );
     }
-    execute_update_series_local(&state, client, series_number)
+    Ok(())
 }
 
 #[tauri::command]
@@ -904,15 +949,18 @@ fn increment_series_number(
 ) -> Result<i32, String> {
     let (mode, host, port) = read_network_settings(&state);
     if mode == "client" {
-        let (val, _, _) = call_remote_with_autofind(
+        if let Ok((val, _, _)) = call_remote_with_autofind(
             &state,
             &host,
             port,
             "increment_series_number",
             json!({ "client": client }),
             10,
-        )?;
-        return Ok(val.as_i64().unwrap_or(1) as i32);
+        ) {
+            let next = val.as_i64().unwrap_or(1) as i32;
+            let _ = execute_update_series_local(&state, client, next);
+            return Ok(next);
+        }
     }
     execute_increment_series_local(&state, client)
 }
@@ -991,7 +1039,7 @@ async fn search_document(
     tauri::async_runtime::spawn_blocking(move || {
         let (mode, host, port) = read_network_settings(&state_arc);
         if mode == "client" {
-            let (val, active_host, active_port) = call_remote_with_autofind(
+            match call_remote_with_autofind(
                 &state_arc,
                 &host,
                 port,
@@ -1002,11 +1050,30 @@ async fn search_document(
                     "refNumber": ref_number,
                 }),
                 30,
-            )?;
-            let mut res: DocumentSearchResult =
-                serde_json::from_value(val).map_err(|e| e.to_string())?;
-            res.source = format!("QuickBooks Host Server ({}:{})", active_host, active_port);
-            return Ok(res);
+            ) {
+                Ok((val, active_host, active_port)) => {
+                    let mut res: DocumentSearchResult =
+                        serde_json::from_value(val).map_err(|e| e.to_string())?;
+                    res.source =
+                        format!("QuickBooks Host Server ({}:{})", active_host, active_port);
+                    return Ok(res);
+                }
+                Err(host_err) => {
+                    // If Host Server is offline, try local QuickBooks Desktop fallback if installed on this workstation
+                    if let Ok(mut local_res) = execute_search_document_local(
+                        &state_arc,
+                        client.clone(),
+                        form_type.clone(),
+                        ref_number.clone(),
+                    ) {
+                        local_res.source =
+                            "Local QuickBooks Fallback (Host Offline — Auto-Syncs on Reconnect)"
+                                .to_string();
+                        return Ok(local_res);
+                    }
+                    return Err(host_err);
+                }
+            }
         }
         execute_search_document_local(&state_arc, client, form_type, ref_number)
     })
@@ -1301,6 +1368,10 @@ fn save_layout_offsets(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    use tauri::Manager;
+
     let appdata_dir = resolve_appdata_dir();
     let sqlite_path = appdata_dir.join("qbsi_settings.sqlite");
 
@@ -1322,8 +1393,69 @@ pub fn run() {
         lan::ensure_lan_server_running(Arc::clone(&app_state), port);
     }
 
+    let state_for_close = Arc::clone(&app_state);
+
     tauri::Builder::default()
         .manage(app_state)
+        .setup(|app| {
+            let open_item = MenuItem::with_id(app, "open", "Open QBSI Window", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(
+                app,
+                "quit",
+                "Exit QBSI Completely (Stops Host Server)",
+                true,
+                None::<&str>,
+            )?;
+            let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
+
+            let mut tray_builder = TrayIconBuilder::new()
+                .menu(&menu)
+                .tooltip("QBSI — QuickBooks Sales Invoice (Host Server Active)")
+                .on_menu_event(|app_handle, event| match event.id.as_ref() {
+                    "open" => {
+                        if let Some(w) = app_handle.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.unminimize();
+                            let _ = w.set_focus();
+                        }
+                    }
+                    "quit" => {
+                        app_handle.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app_handle = tray.app_handle();
+                        if let Some(w) = app_handle.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.unminimize();
+                            let _ = w.set_focus();
+                        }
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            let _ = tray_builder.build(app);
+            Ok(())
+        })
+        .on_window_event(move |window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let (curr_mode, _, _) = read_network_settings(&state_for_close);
+                if curr_mode == "host" {
+                    // Keep Host Server alive in the Windows System Tray when X is clicked
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_client_config,
             update_series_number,
