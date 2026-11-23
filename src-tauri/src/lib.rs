@@ -779,6 +779,76 @@ pub(crate) fn execute_save_layout_offsets_local(
 }
 
 // ============================================================================
+// Auto-Find Host & Failover Helpers for Client Workstations
+// ============================================================================
+
+fn persist_discovered_host(state: &AppState, info: &lan::DiscoveredHostInfo) {
+    if let Ok(_guard) = state.db_mutex.lock() {
+        if let Ok(conn) = Connection::open(&state.sqlite_path) {
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO ProgrammerConfig (Key, Value) VALUES ('server_host', ?1)",
+                params![info.host_ip],
+            );
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO ProgrammerConfig (Key, Value) VALUES ('server_port', ?1)",
+                params![info.port.to_string()],
+            );
+            if !info.enabled_clients.is_empty() {
+                if let Ok(enabled_json) = serde_json::to_string(&info.enabled_clients) {
+                    let _ = conn.execute(
+                        "INSERT OR REPLACE INTO ProgrammerConfig (Key, Value) VALUES ('enabled_clients', ?1)",
+                        params![enabled_json],
+                    );
+                }
+            }
+            if !info.default_client.is_empty() {
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO ProgrammerConfig (Key, Value) VALUES ('default_client', ?1)",
+                    params![info.default_client],
+                );
+            }
+        }
+    }
+    log_to_file(
+        &state.appdata_dir,
+        "app_log.txt",
+        &format!(
+            "Auto-discovered QBSI Host Server on LAN at {}:{} (Client: {})",
+            info.host_ip, info.port, info.default_client
+        ),
+    );
+}
+
+fn call_remote_with_autofind(
+    state: &AppState,
+    host: &str,
+    port: u16,
+    method: &str,
+    params: serde_json::Value,
+    timeout_secs: u64,
+) -> Result<(serde_json::Value, String, u16), String> {
+    match lan::call_remote_host(host, port, method, params.clone(), timeout_secs) {
+        Ok(val) => Ok((val, host.to_string(), port)),
+        Err(first_err) => {
+            // Host IP may have changed on the router (DHCP). Attempt automatic LAN discovery:
+            if let Ok(found) = lan::discover_host_on_lan(port) {
+                persist_discovered_host(state, &found);
+                let retry_val = lan::call_remote_host(
+                    &found.host_ip,
+                    found.port,
+                    method,
+                    params,
+                    timeout_secs,
+                )?;
+                Ok((retry_val, found.host_ip, found.port))
+            } else {
+                Err(first_err)
+            }
+        }
+    }
+}
+
+// ============================================================================
 // Tauri Commands (Automatically route to Local or Remote Host based on Mode)
 // ============================================================================
 
@@ -789,8 +859,18 @@ fn get_client_config(
 ) -> Result<ClientConfigResponse, String> {
     let (mode, host, port) = read_network_settings(&state);
     if mode == "client" {
-        let mut cfg = lan::remote_get_client_config(&host, port, &client)?;
-        cfg.db_status.accdb_path = format!("Connected to Host Server ({}:{})", host, port);
+        let (val, active_host, active_port) = call_remote_with_autofind(
+            &state,
+            &host,
+            port,
+            "get_client_config",
+            json!({ "client": client }),
+            10,
+        )?;
+        let mut cfg: ClientConfigResponse =
+            serde_json::from_value(val).map_err(|e| e.to_string())?;
+        cfg.db_status.accdb_path =
+            format!("Connected to Host Server ({}:{})", active_host, active_port);
         return Ok(cfg);
     }
     execute_get_client_config_local(&state, client)
@@ -804,7 +884,8 @@ fn update_series_number(
 ) -> Result<(), String> {
     let (mode, host, port) = read_network_settings(&state);
     if mode == "client" {
-        lan::call_remote_host(
+        call_remote_with_autofind(
+            &state,
             &host,
             port,
             "update_series_number",
@@ -823,7 +904,8 @@ fn increment_series_number(
 ) -> Result<i32, String> {
     let (mode, host, port) = read_network_settings(&state);
     if mode == "client" {
-        let val = lan::call_remote_host(
+        let (val, _, _) = call_remote_with_autofind(
+            &state,
             &host,
             port,
             "increment_series_number",
@@ -844,7 +926,8 @@ fn update_ac_no_and_date(
 ) -> Result<(), String> {
     let (mode, host, port) = read_network_settings(&state);
     if mode == "client" {
-        lan::call_remote_host(
+        call_remote_with_autofind(
+            &state,
             &host,
             port,
             "update_ac_no_and_date",
@@ -864,7 +947,8 @@ fn update_signatory(
 ) -> Result<(), String> {
     let (mode, host, port) = read_network_settings(&state);
     if mode == "client" {
-        lan::call_remote_host(
+        call_remote_with_autofind(
+            &state,
             &host,
             port,
             "update_signatory",
@@ -883,7 +967,8 @@ fn save_history_dr(
 ) -> Result<(), String> {
     let (mode, host, port) = read_network_settings(&state);
     if mode == "client" {
-        lan::call_remote_host(
+        call_remote_with_autofind(
+            &state,
             &host,
             port,
             "save_history_dr",
@@ -906,7 +991,22 @@ async fn search_document(
     tauri::async_runtime::spawn_blocking(move || {
         let (mode, host, port) = read_network_settings(&state_arc);
         if mode == "client" {
-            return lan::remote_search_document(&host, port, &client, &form_type, &ref_number);
+            let (val, active_host, active_port) = call_remote_with_autofind(
+                &state_arc,
+                &host,
+                port,
+                "search_document",
+                json!({
+                    "client": client,
+                    "formType": form_type,
+                    "refNumber": ref_number,
+                }),
+                30,
+            )?;
+            let mut res: DocumentSearchResult =
+                serde_json::from_value(val).map_err(|e| e.to_string())?;
+            res.source = format!("QuickBooks Host Server ({}:{})", active_host, active_port);
+            return Ok(res);
         }
         execute_search_document_local(&state_arc, client, form_type, ref_number)
     })
@@ -920,7 +1020,14 @@ async fn reset_qb_permission(state: tauri::State<'_, Arc<AppState>>) -> Result<S
     tauri::async_runtime::spawn_blocking(move || {
         let (mode, host, port) = read_network_settings(&state_arc);
         if mode == "client" {
-            let val = lan::call_remote_host(&host, port, "reset_qb_permission", json!({}), 20)?;
+            let (val, _, _) = call_remote_with_autofind(
+                &state_arc,
+                &host,
+                port,
+                "reset_qb_permission",
+                json!({}),
+                20,
+            )?;
             return Ok(val.as_str().unwrap_or("Completed on Host Server.").to_string());
         }
         execute_reset_qb_permission_local(&state_arc)
@@ -934,15 +1041,18 @@ fn get_app_deployment_config(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<AppDeploymentConfig, String> {
     let mut cfg = execute_get_deployment_local(&state)?;
-    if cfg.network_mode == "client" && !cfg.server_host.trim().is_empty() {
-        // Attempt to sync enabled_clients & default_client from the Host Server
-        if let Ok(remote_val) = lan::call_remote_host(
+    if cfg.network_mode == "client" {
+        // Attempt to sync enabled_clients & default_client from the Host Server (with auto-discovery fallback)
+        if let Ok((remote_val, active_host, active_port)) = call_remote_with_autofind(
+            &state,
             &cfg.server_host,
             cfg.server_port,
             "get_deployment",
             json!({}),
             3,
         ) {
+            cfg.server_host = active_host;
+            cfg.server_port = active_port;
             if let Ok(remote_cfg) = serde_json::from_value::<AppDeploymentConfig>(remote_val) {
                 if !remote_cfg.enabled_clients.is_empty() {
                     cfg.enabled_clients = remote_cfg.enabled_clients;
@@ -1128,13 +1238,32 @@ async fn test_lan_connection(server_host: String, server_port: u16) -> Result<St
 }
 
 #[tauri::command]
+async fn auto_find_lan_host(
+    state: tauri::State<'_, Arc<AppState>>,
+    preferred_port: u16,
+    save_for_client: bool,
+) -> Result<lan::DiscoveredHostInfo, String> {
+    let state_arc = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let found = lan::discover_host_on_lan(preferred_port)?;
+        if save_for_client {
+            persist_discovered_host(&state_arc, &found);
+        }
+        Ok(found)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn get_layout_offsets(
     state: tauri::State<'_, Arc<AppState>>,
     layout_key: String,
 ) -> Result<String, String> {
     let (mode, host, port) = read_network_settings(&state);
     if mode == "client" {
-        if let Ok(val) = lan::call_remote_host(
+        if let Ok((val, _, _)) = call_remote_with_autofind(
+            &state,
             &host,
             port,
             "get_layout_offsets",
@@ -1157,7 +1286,8 @@ fn save_layout_offsets(
 ) -> Result<(), String> {
     let (mode, host, port) = read_network_settings(&state);
     if mode == "client" {
-        lan::call_remote_host(
+        call_remote_with_autofind(
+            &state,
             &host,
             port,
             "save_layout_offsets",
@@ -1207,6 +1337,7 @@ pub fn run() {
             verify_programmer_passcode,
             save_app_deployment_config,
             test_lan_connection,
+            auto_find_lan_host,
             get_layout_offsets,
             save_layout_offsets,
         ])

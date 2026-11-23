@@ -3,6 +3,7 @@ import {
   AppDeploymentConfig,
   ClientConfigResponse,
   ClientId,
+  DiscoveredHostInfo,
   DocumentSearchResult,
   FormType,
   HistoryDRDetails,
@@ -90,6 +91,16 @@ export async function testLanConnection(
   return await invoke<string>("test_lan_connection", {
     serverHost,
     serverPort,
+  });
+}
+
+export async function autoFindLanHost(
+  preferredPort: number,
+  saveForClient: boolean
+): Promise<DiscoveredHostInfo> {
+  return await invoke<DiscoveredHostInfo>("auto_find_lan_host", {
+    preferredPort,
+    saveForClient,
   });
 }
 

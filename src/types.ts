@@ -151,6 +151,13 @@ export interface AppDeploymentConfig {
   localIp: string;
 }
 
+export interface DiscoveredHostInfo {
+  hostIp: string;
+  port: number;
+  defaultClient: ClientId;
+  enabledClients: ClientId[];
+}
+
 export interface FieldOffset {
   dx: number;
   dy: number;

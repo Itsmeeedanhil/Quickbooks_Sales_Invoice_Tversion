@@ -1,19 +1,20 @@
 use crate::{
-     execute_get_client_config_local, execute_get_deployment_local,
+    execute_get_client_config_local, execute_get_deployment_local,
     execute_get_layout_offsets_local, execute_increment_series_local,
     execute_reset_qb_permission_local, execute_save_history_dr_local,
     execute_save_layout_offsets_local, execute_search_document_local,
     execute_update_ac_no_local, execute_update_series_local, execute_update_signatory_local,
-    AppDeploymentConfig, AppState, ClientConfigResponse, DocumentSearchResult, HistoryDRDetails,
-    SignatoryData,
+    AppDeploymentConfig, AppState, HistoryDRDetails, SignatoryData,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
+
+const DISCOVERY_MAGIC_REQ: &str = "QBSI_DISCOVER_HOST_V1";
 
 #[derive(Debug, Serialize, Deserialize)]
 struct LanRpcRequest {
@@ -26,6 +27,15 @@ struct LanRpcResponse {
     pub ok: bool,
     pub data: Value,
     pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredHostInfo {
+    pub host_ip: String,
+    pub port: u16,
+    pub default_client: String,
+    pub enabled_clients: Vec<String>,
 }
 
 /// Detects the primary local LAN IPv4 address of this machine without sending any traffic.
@@ -60,10 +70,10 @@ pub fn call_remote_host(
         .next()
         .ok_or_else(|| format!("Could not resolve Host Server address '{}'.", target))?;
 
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(4)).map_err(|e| {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|e| {
         format!(
-            "Cannot connect to QBSI Host Server at {} ({}). Ensure the Host PC is running QBSI in Host/Server Mode and port {} is allowed.",
-            target, e, server_port
+            "Cannot connect to QBSI Host Server at {} ({}). Ensure the Host PC is running QBSI in Host/Server Mode or click 'Auto-Find Host'.",
+            target, e
         )
     })?;
 
@@ -102,7 +112,110 @@ pub fn call_remote_host(
     }
 }
 
-/// Ensures the background LAN TCP Listener is running on `port` when `network_mode == "host"`.
+/// Automatically discovers an active QBSI Host Server on the local network:
+/// 1. Broadcasts a fast UDP discovery packet on `port + 1` (and default 8788).
+/// 2. If UDP broadcast is filtered by the router, falls back to a fast parallel TCP scan
+///    across the local `/24` subnet on `port`.
+pub fn discover_host_on_lan(preferred_port: u16) -> Result<DiscoveredHostInfo, String> {
+    let tcp_port = if preferred_port == 0 { 8787 } else { preferred_port };
+    let udp_port = tcp_port.saturating_add(1);
+    let local_ip = detect_local_lan_ip();
+
+    // 1. Try fast UDP Broadcast Discovery (~300ms)
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        let _ = sock.set_broadcast(true);
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(450)));
+
+        let mut broadcast_targets = vec![format!("255.255.255.255:{}", udp_port)];
+        let parts: Vec<&str> = local_ip.split('.').collect();
+        if parts.len() == 4 {
+            broadcast_targets.push(format!("{}.{}.{}.255:{}", parts[0], parts[1], parts[2], udp_port));
+        }
+
+        for bcast in &broadcast_targets {
+            let _ = sock.send_to(DISCOVERY_MAGIC_REQ.as_bytes(), bcast);
+        }
+
+        let mut buf = [0u8; 1024];
+        if let Ok((len, peer_addr)) = sock.recv_from(&mut buf) {
+            if let Ok(text) = std::str::from_utf8(&buf[..len]) {
+                if let Ok(mut info) = serde_json::from_str::<DiscoveredHostInfo>(text.trim()) {
+                    if info.host_ip.is_empty() || info.host_ip == "127.0.0.1" {
+                        info.host_ip = peer_addr.ip().to_string();
+                    }
+                    return Ok(info);
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: Parallel TCP Subnet Scan across x.x.x.1..254 on `tcp_port`
+    let parts: Vec<&str> = local_ip.split('.').collect();
+    if parts.len() == 4 {
+        let prefix = format!("{}.{}.{}", parts[0], parts[1], parts[2]);
+        let (tx, rx) = mpsc::channel::<DiscoveredHostInfo>();
+
+        // Scan in 4 waves of ~64 hosts so we don't spawn too many threads at once
+        for chunk_start in (1..=254u16).step_by(64) {
+            let chunk_end = (chunk_start + 63).min(254);
+            let mut handles = Vec::new();
+
+            for last_octet in chunk_start..=chunk_end {
+                let candidate_ip = format!("{}.{}", prefix, last_octet);
+                let tx_clone = tx.clone();
+                handles.push(thread::spawn(move || {
+                    let target = format!("{}:{}", candidate_ip, tcp_port);
+                    if let Ok(mut addrs) = target.to_socket_addrs() {
+                        if let Some(addr) = addrs.next() {
+                            if TcpStream::connect_timeout(&addr, Duration::from_millis(220)).is_ok()
+                            {
+                                if let Ok(val) = call_remote_host(
+                                    &candidate_ip,
+                                    tcp_port,
+                                    "ping",
+                                    json!({}),
+                                    2,
+                                ) {
+                                    let default_client = val
+                                        .get("defaultClient")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("Enclosure")
+                                        .to_string();
+                                    let enabled_clients: Vec<String> = val
+                                        .get("enabledClients")
+                                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                        .unwrap_or_else(|| vec![default_client.clone()]);
+
+                                    let _ = tx_clone.send(DiscoveredHostInfo {
+                                        host_ip: candidate_ip,
+                                        port: tcp_port,
+                                        default_client,
+                                        enabled_clients,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }));
+            }
+
+            // Check if any host in this wave responded
+            for h in handles {
+                let _ = h.join();
+            }
+            if let Ok(found) = rx.try_recv() {
+                return Ok(found);
+            }
+        }
+    }
+
+    Err(format!(
+        "No active QBSI Host Server found on local network ({}/24, Port {}). Please make sure the Server PC has QBSI open and is set to 'Host / Server PC' mode.",
+        local_ip, tcp_port
+    ))
+}
+
+/// Ensures the background LAN TCP Listener AND UDP Auto-Discovery Responder are running when `network_mode == "host"`.
 pub fn ensure_lan_server_running(state: Arc<AppState>, port: u16) {
     let mut active_port_guard = match state.active_server_port.lock() {
         Ok(g) => g,
@@ -110,7 +223,6 @@ pub fn ensure_lan_server_running(state: Arc<AppState>, port: u16) {
     };
 
     if *active_port_guard == port && port != 0 {
-        // Already listening on this port
         return;
     }
 
@@ -120,23 +232,65 @@ pub fn ensure_lan_server_running(state: Arc<AppState>, port: u16) {
             *active_port_guard = port;
             drop(active_port_guard);
 
-            let state_clone = Arc::clone(&state);
+            // Spawn TCP JSON-RPC Listener
+            let state_tcp = Arc::clone(&state);
             thread::spawn(move || {
                 for incoming in listener.incoming() {
                     if let Ok(stream) = incoming {
-                        // Check if this port is still the active port
-                        if let Ok(curr_port) = state_clone.active_server_port.lock() {
+                        if let Ok(curr_port) = state_tcp.active_server_port.lock() {
                             if *curr_port != port {
                                 break;
                             }
                         }
-                        let peer_state = Arc::clone(&state_clone);
+                        let peer_state = Arc::clone(&state_tcp);
                         thread::spawn(move || {
                             handle_lan_client_stream(peer_state, stream);
                         });
                     }
                 }
             });
+
+            // Spawn UDP Auto-Discovery Responder on `port + 1` (e.g. 8788)
+            let udp_port = port.saturating_add(1);
+            let udp_bind = format!("0.0.0.0:{}", udp_port);
+            if let Ok(udp_sock) = UdpSocket::bind(&udp_bind) {
+                let state_udp = Arc::clone(&state);
+                thread::spawn(move || {
+                    let mut buf = [0u8; 512];
+                    loop {
+                        if let Ok(curr_port) = state_udp.active_server_port.lock() {
+                            if *curr_port != port {
+                                break;
+                            }
+                        }
+                        if let Ok((len, src_addr)) = udp_sock.recv_from(&mut buf) {
+                            if let Ok(msg) = std::str::from_utf8(&buf[..len]) {
+                                if msg.trim() == DISCOVERY_MAGIC_REQ {
+                                    let dep = execute_get_deployment_local(&state_udp).unwrap_or(
+                                        AppDeploymentConfig {
+                                            enabled_clients: vec!["Enclosure".to_string()],
+                                            default_client: "Enclosure".to_string(),
+                                            network_mode: "host".to_string(),
+                                            server_host: detect_local_lan_ip(),
+                                            server_port: port,
+                                            local_ip: detect_local_lan_ip(),
+                                        },
+                                    );
+                                    let info = DiscoveredHostInfo {
+                                        host_ip: detect_local_lan_ip(),
+                                        port,
+                                        default_client: dep.default_client,
+                                        enabled_clients: dep.enabled_clients,
+                                    };
+                                    if let Ok(reply) = serde_json::to_string(&info) {
+                                        let _ = udp_sock.send_to(reply.as_bytes(), src_addr);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
         }
         Err(err) => {
             crate::log_to_file(
@@ -335,37 +489,4 @@ fn dispatch_rpc_request(state: &AppState, req: LanRpcRequest) -> LanRpcResponse 
             error,
         },
     }
-}
-
-// Typed helpers for Client Mode callers
-pub fn remote_get_client_config(
-    host: &str,
-    port: u16,
-    client: &str,
-) -> Result<ClientConfigResponse, String> {
-    let val = call_remote_host(host, port, "get_client_config", json!({ "client": client }), 10)?;
-    serde_json::from_value(val).map_err(|e| e.to_string())
-}
-
-pub fn remote_search_document(
-    host: &str,
-    port: u16,
-    client: &str,
-    form_type: &str,
-    ref_number: &str,
-) -> Result<DocumentSearchResult, String> {
-    let val = call_remote_host(
-        host,
-        port,
-        "search_document",
-        json!({
-            "client": client,
-            "formType": form_type,
-            "refNumber": ref_number,
-        }),
-        30,
-    )?;
-    let mut res: DocumentSearchResult = serde_json::from_value(val).map_err(|e| e.to_string())?;
-    res.source = format!("QuickBooks Host Server ({}:{})", host, port);
-    Ok(res)
 }

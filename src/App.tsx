@@ -36,6 +36,7 @@ import {
   TransferInventoryData,
 } from "./types";
 import {
+  autoFindLanHost,
   getAppDeploymentConfig,
   getClientConfig,
   getLayoutOffsets,
@@ -350,6 +351,50 @@ export function App() {
     } catch (err) {
       setProgPingStatus("");
       setProgError(String(err));
+    }
+  };
+
+  const handleAutoFindHostInProgrammer = async () => {
+    setProgError("");
+    setProgPingStatus("Scanning local network for QBSI Host Server...");
+    const parsedPort = parseInt(draftServerPort.replace(/\D/g, ""), 10) || 8787;
+    try {
+      const found = await autoFindLanHost(parsedPort, false);
+      setDraftServerHost(found.hostIp);
+      setDraftServerPort(String(found.port));
+      if (found.enabledClients && found.enabledClients.length > 0) {
+        setDraftEnabledClients(found.enabledClients);
+        setDraftDefaultClient(found.defaultClient || found.enabledClients[0]);
+      }
+      setProgPingStatus(
+        `Found Host Server at ${found.hostIp}:${found.port} (Active Client: ${found.defaultClient})`
+      );
+    } catch (err) {
+      setProgPingStatus("");
+      setProgError(String(err));
+    }
+  };
+
+  // User-accessible Auto-Find Host button for Client Workstations (no passcode required)
+  const handleWorkstationAutoReconnect = async () => {
+    setIsBusy(true);
+    showToast("info", "Scanning local network to auto-find QBSI Host Server...");
+    try {
+      const found = await autoFindLanHost(serverPort || 8787, true);
+      setServerHost(found.hostIp);
+      setServerPort(found.port);
+      if (found.enabledClients && found.enabledClients.length > 0) {
+        setEnabledClients(found.enabledClients);
+        setClient(found.defaultClient || found.enabledClients[0]);
+      }
+      showToast(
+        "success",
+        `Reconnected to QBSI Host Server at ${found.hostIp}:${found.port} (Client: ${found.defaultClient}).`
+      );
+    } catch (err) {
+      showToast("error", String(err));
+    } finally {
+      setIsBusy(false);
     }
   };
 
@@ -796,6 +841,18 @@ export function App() {
         </div>
 
         <div className="topbar-right">
+          {networkMode === "client" && (
+            <button
+              type="button"
+              className="btn-topbar"
+              onClick={handleWorkstationAutoReconnect}
+              disabled={isBusy}
+              title="Automatically scan the network and reconnect to the QBSI Host Server if its IP changed"
+            >
+              <Search size={14} />
+              Auto-Find Host
+            </button>
+          )}
           <div className="db-pill" title={dbStatus.accdbPath}>
             <Database size={14} />
             <span>
@@ -1967,10 +2024,18 @@ export function App() {
                   <div className="lan-test-row">
                     <button
                       type="button"
+                      className="btn-primary btn-sm"
+                      onClick={handleAutoFindHostInProgrammer}
+                    >
+                      <Search size={13} />
+                      Auto-Find Host on LAN
+                    </button>
+                    <button
+                      type="button"
                       className="btn-secondary btn-sm"
                       onClick={handleTestLanConnection}
                     >
-                      Test Connection to Host Server
+                      Test Connection
                     </button>
                     {progPingStatus && (
                       <span className="lan-ping-ok" role="status">
