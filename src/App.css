@@ -687,13 +687,71 @@ dialog::backdrop {
 }
 
 .prog-dialog {
-  max-width: 560px;
+  max-width: 620px;
 }
 
 .prog-form {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.radio-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.radio-stack .radio-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 0.82rem;
+  line-height: 1.35;
+}
+
+.radio-stack .radio-item input[type="radio"] {
+  margin-top: 2px;
+  accent-color: var(--qbsi-green-dark);
+}
+
+.lan-config-box {
+  background-color: #f8fafc;
+  border: 1px solid var(--qbsi-border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.lan-ip-banner {
+  background-color: var(--qbsi-green-light);
+  border: 1px solid var(--qbsi-green-dark);
+  color: var(--qbsi-green-dark);
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 0.8rem;
+}
+
+.lan-client-grid {
+  display: grid;
+  grid-template-columns: 1fr 110px;
+  gap: 10px;
+}
+
+.lan-test-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.lan-ping-ok {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--qbsi-green-dark);
 }
 
 .prog-client-list {

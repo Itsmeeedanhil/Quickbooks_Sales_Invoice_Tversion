@@ -1,18 +1,22 @@
+mod lan;
 mod qbxml;
 
 use chrono::Local;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub struct AppState {
     pub appdata_dir: PathBuf,
     pub sqlite_path: PathBuf,
     pub db_mutex: Mutex<()>,
+    pub qb_mutex: Mutex<()>,
+    pub active_server_port: Mutex<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -161,6 +165,10 @@ pub struct DocumentSearchResult {
 pub struct AppDeploymentConfig {
     pub enabled_clients: Vec<String>,
     pub default_client: String,
+    pub network_mode: String, // "host" | "client" | "standalone"
+    pub server_host: String,
+    pub server_port: u16,
+    pub local_ip: String,
 }
 
 /// Resolves the runtime data directory OUTSIDE `src-tauri/` in development,
@@ -193,7 +201,7 @@ fn resolve_appdata_dir() -> PathBuf {
     fallback
 }
 
-fn log_to_file(appdata_dir: &Path, file_name: &str, message: &str) {
+pub(crate) fn log_to_file(appdata_dir: &Path, file_name: &str, message: &str) {
     let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let line = format!("{} - {}\n", timestamp, message);
     let log_path = appdata_dir.join(file_name);
@@ -266,6 +274,18 @@ fn init_sqlite_schema(conn: &Connection) -> Result<(), String> {
         "INSERT OR IGNORE INTO ProgrammerConfig (Key, Value) VALUES ('passcode', 'admin1234')",
         [],
     );
+    let _ = conn.execute(
+        "INSERT OR IGNORE INTO ProgrammerConfig (Key, Value) VALUES ('network_mode', 'host')",
+        [],
+    );
+    let _ = conn.execute(
+        "INSERT OR IGNORE INTO ProgrammerConfig (Key, Value) VALUES ('server_host', '127.0.0.1')",
+        [],
+    );
+    let _ = conn.execute(
+        "INSERT OR IGNORE INTO ProgrammerConfig (Key, Value) VALUES ('server_port', '8787')",
+        [],
+    );
 
     for client in ["Enclosure", "FP", "PBS", "IVP", "MET", "NHC", "MEDILIGHT"] {
         let _ = conn.execute(
@@ -281,9 +301,118 @@ fn init_sqlite_schema(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
-fn get_client_config(
-    state: tauri::State<'_, AppState>,
+// ============================================================================
+// Local Execution Helpers (Used by Host/Standalone PC and LAN Server Handler)
+// ============================================================================
+
+pub(crate) fn read_network_settings(state: &AppState) -> (String, String, u16) {
+    let Ok(_guard) = state.db_mutex.lock() else {
+        return ("host".to_string(), "127.0.0.1".to_string(), 8787);
+    };
+    let Ok(conn) = Connection::open(&state.sqlite_path) else {
+        return ("host".to_string(), "127.0.0.1".to_string(), 8787);
+    };
+
+    let mode: String = conn
+        .query_row(
+            "SELECT Value FROM ProgrammerConfig WHERE Key = 'network_mode'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| "host".to_string());
+
+    let host: String = conn
+        .query_row(
+            "SELECT Value FROM ProgrammerConfig WHERE Key = 'server_host'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| "127.0.0.1".to_string());
+
+    let port_str: String = conn
+        .query_row(
+            "SELECT Value FROM ProgrammerConfig WHERE Key = 'server_port'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| "8787".to_string());
+
+    let port = port_str.parse::<u16>().unwrap_or(8787);
+    (mode, host, port)
+}
+
+pub(crate) fn execute_get_deployment_local(
+    state: &AppState,
+) -> Result<AppDeploymentConfig, String> {
+    let _guard = state.db_mutex.lock().map_err(|e| e.to_string())?;
+    let conn = Connection::open(&state.sqlite_path).map_err(|e| e.to_string())?;
+
+    let enabled_json: String = conn
+        .query_row(
+            "SELECT Value FROM ProgrammerConfig WHERE Key = 'enabled_clients'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| {
+            "[\"Enclosure\",\"FP\",\"PBS\",\"NHC\",\"MET\",\"IVP\",\"MEDILIGHT\"]".to_string()
+        });
+
+    let mut enabled_clients: Vec<String> = serde_json::from_str(&enabled_json)
+        .unwrap_or_else(|_| vec!["Enclosure".to_string()]);
+
+    if enabled_clients.is_empty() {
+        enabled_clients.push("Enclosure".to_string());
+    }
+
+    let mut default_client: String = conn
+        .query_row(
+            "SELECT Value FROM ProgrammerConfig WHERE Key = 'default_client'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| enabled_clients[0].clone());
+
+    if !enabled_clients.contains(&default_client) {
+        default_client = enabled_clients[0].clone();
+    }
+
+    let network_mode: String = conn
+        .query_row(
+            "SELECT Value FROM ProgrammerConfig WHERE Key = 'network_mode'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| "host".to_string());
+
+    let server_host: String = conn
+        .query_row(
+            "SELECT Value FROM ProgrammerConfig WHERE Key = 'server_host'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| "127.0.0.1".to_string());
+
+    let port_str: String = conn
+        .query_row(
+            "SELECT Value FROM ProgrammerConfig WHERE Key = 'server_port'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| "8787".to_string());
+    let server_port = port_str.parse::<u16>().unwrap_or(8787);
+
+    Ok(AppDeploymentConfig {
+        enabled_clients,
+        default_client,
+        network_mode,
+        server_host,
+        server_port,
+        local_ip: lan::detect_local_lan_ip(),
+    })
+}
+
+pub(crate) fn execute_get_client_config_local(
+    state: &AppState,
     client: String,
 ) -> Result<ClientConfigResponse, String> {
     let _guard = state.db_mutex.lock().map_err(|e| e.to_string())?;
@@ -351,9 +480,8 @@ fn get_client_config(
     })
 }
 
-#[tauri::command]
-fn update_series_number(
-    state: tauri::State<'_, AppState>,
+pub(crate) fn execute_update_series_local(
+    state: &AppState,
     client: String,
     series_number: i32,
 ) -> Result<(), String> {
@@ -373,9 +501,37 @@ fn update_series_number(
     Ok(())
 }
 
-#[tauri::command]
-fn update_ac_no_and_date(
-    state: tauri::State<'_, AppState>,
+pub(crate) fn execute_increment_series_local(
+    state: &AppState,
+    client: String,
+) -> Result<i32, String> {
+    let _guard = state.db_mutex.lock().map_err(|e| e.to_string())?;
+    let conn = Connection::open(&state.sqlite_path).map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT INTO SeriesNumber (Client, Series) VALUES (?1, 2)
+         ON CONFLICT(Client) DO UPDATE SET Series = Series + 1",
+        params![client],
+    )
+    .map_err(|e| e.to_string())?;
+
+    let next: i32 = conn
+        .query_row(
+            "SELECT Series FROM SeriesNumber WHERE Client = ?1",
+            params![client],
+            |r| r.get(0),
+        )
+        .unwrap_or(1);
+
+    log_to_file(
+        &state.appdata_dir,
+        "app_log.txt",
+        &format!("Atomically incremented series number for {} to {}", client, next),
+    );
+    Ok(next)
+}
+
+pub(crate) fn execute_update_ac_no_local(
+    state: &AppState,
     client: String,
     ac_no: String,
     date_issued: String,
@@ -391,14 +547,16 @@ fn update_ac_no_and_date(
     log_to_file(
         &state.appdata_dir,
         "app_log.txt",
-        &format!("Saved BIR Permit / AC No for {}: {} ({})", client, ac_no, date_issued),
+        &format!(
+            "Saved BIR Permit / AC No for {}: {} ({})",
+            client, ac_no, date_issued
+        ),
     );
     Ok(())
 }
 
-#[tauri::command]
-fn update_signatory(
-    state: tauri::State<'_, AppState>,
+pub(crate) fn execute_update_signatory_local(
+    state: &AppState,
     client: String,
     signatory: SignatoryData,
 ) -> Result<(), String> {
@@ -424,9 +582,8 @@ fn update_signatory(
     Ok(())
 }
 
-#[tauri::command]
-fn save_history_dr(
-    state: tauri::State<'_, AppState>,
+pub(crate) fn execute_save_history_dr_local(
+    state: &AppState,
     details: HistoryDRDetails,
 ) -> Result<(), String> {
     if details.ref_number.trim().is_empty() {
@@ -481,9 +638,8 @@ fn query_history_dr_sqlite(conn: &Connection, ref_number: &str) -> Option<Histor
     .ok()
 }
 
-#[tauri::command]
-async fn search_document(
-    state: tauri::State<'_, AppState>,
+pub(crate) fn execute_search_document_local(
+    state: &AppState,
     client: String,
     form_type: String,
     ref_number: String,
@@ -493,17 +649,14 @@ async fn search_document(
         return Err("Please enter a reference number.".to_string());
     }
 
-    let appdata_dir = state.appdata_dir.clone();
-    let sqlite_path = state.sqlite_path.clone();
-
     let history_dr = {
         let _guard = state.db_mutex.lock().map_err(|e| e.to_string())?;
-        let conn = Connection::open(&sqlite_path).map_err(|e| e.to_string())?;
+        let conn = Connection::open(&state.sqlite_path).map_err(|e| e.to_string())?;
         query_history_dr_sqlite(&conn, &ref_trimmed)
     };
 
     log_to_file(
-        &appdata_dir,
+        &state.appdata_dir,
         "datasync_log.txt",
         &format!(
             "QBSDK Live Query: client={} form={} RefNumber={}",
@@ -511,224 +664,82 @@ async fn search_document(
         ),
     );
 
-    tauri::async_runtime::spawn_blocking(move || {
-        let is_transfer_query = client == "NHC" && form_type == "Delivery Receipt";
+    // Serialize QuickBooks COM calls so concurrent multi-user requests never collide
+    let _qb_lock = state.qb_mutex.lock().map_err(|e| e.to_string())?;
 
-        let mut invoices: Vec<InvoiceData> = Vec::new();
-        let mut transfers: Vec<TransferInventoryData> = Vec::new();
+    let is_transfer_query = client == "NHC" && form_type == "Delivery Receipt";
+    let mut invoices: Vec<InvoiceData> = Vec::new();
+    let mut transfers: Vec<TransferInventoryData> = Vec::new();
 
-        if is_transfer_query {
-            transfers = qbxml::query_transfers_from_qb(&ref_trimmed).map_err(|err| {
-                log_to_file(
-                    &appdata_dir,
-                    "datasync_log.txt",
-                    &format!("QBSDK Error for RefNumber {}: {}", ref_trimmed, err),
-                );
-                format!("QuickBooks SDK Error: {}", err)
-            })?;
-        } else {
-            invoices = qbxml::query_invoices_from_qb(&ref_trimmed, &client).map_err(|err| {
-                log_to_file(
-                    &appdata_dir,
-                    "datasync_log.txt",
-                    &format!("QBSDK Error for RefNumber {}: {}", ref_trimmed, err),
-                );
-                format!("QuickBooks SDK Error: {}", err)
-            })?;
-
-            if invoices.is_empty() && client == "MET" {
-                invoices = qbxml::query_sales_orders_from_qb(&ref_trimmed).map_err(|err| {
-                    log_to_file(
-                        &appdata_dir,
-                        "datasync_log.txt",
-                        &format!("QBSDK SO Error for RefNumber {}: {}", ref_trimmed, err),
-                    );
-                    format!("QuickBooks SDK Error: {}", err)
-                })?;
-            }
-        }
-
-        let found = if is_transfer_query {
-            !transfers.is_empty()
-        } else {
-            !invoices.is_empty()
-        };
-
-        let message = if found {
-            format!(
-                "Loaded {} (Ref #{}) from live QuickBooks Desktop via QBSDK.",
-                form_type, ref_trimmed
-            )
-        } else {
-            format!(
-                "No {} found in QuickBooks for reference number '{}'.",
-                form_type, ref_trimmed
-            )
-        };
-
-        log_to_file(&appdata_dir, "datasync_log.txt", &message);
-
-        Ok(DocumentSearchResult {
-            found,
-            source: "QuickBooks Desktop Live (QBSDK)".to_string(),
-            invoices,
-            transfers,
-            history_dr,
-            message,
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn reset_qb_permission() -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        qbxml::reauthorize_quickbooks()
-            .map_err(|e| format!("Reauthorization Error: {}", e))?;
-        Ok("If no popup appeared, remove the app manually in QuickBooks → Preferences → Integrated Applications.".to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-fn get_app_deployment_config(
-    state: tauri::State<'_, AppState>,
-) -> Result<AppDeploymentConfig, String> {
-    let _guard = state.db_mutex.lock().map_err(|e| e.to_string())?;
-    let conn = Connection::open(&state.sqlite_path).map_err(|e| e.to_string())?;
-
-    let enabled_json: String = conn
-        .query_row(
-            "SELECT Value FROM ProgrammerConfig WHERE Key = 'enabled_clients'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or_else(|_| {
-            "[\"Enclosure\",\"FP\",\"PBS\",\"NHC\",\"MET\",\"IVP\",\"MEDILIGHT\"]".to_string()
-        });
-
-    let mut enabled_clients: Vec<String> = serde_json::from_str(&enabled_json)
-        .unwrap_or_else(|_| vec!["Enclosure".to_string()]);
-
-    if enabled_clients.is_empty() {
-        enabled_clients.push("Enclosure".to_string());
-    }
-
-    let mut default_client: String = conn
-        .query_row(
-            "SELECT Value FROM ProgrammerConfig WHERE Key = 'default_client'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or_else(|_| enabled_clients[0].clone());
-
-    if !enabled_clients.contains(&default_client) {
-        default_client = enabled_clients[0].clone();
-    }
-
-    Ok(AppDeploymentConfig {
-        enabled_clients,
-        default_client,
-    })
-}
-
-#[tauri::command]
-fn verify_programmer_passcode(
-    state: tauri::State<'_, AppState>,
-    passcode: String,
-) -> Result<bool, String> {
-    let _guard = state.db_mutex.lock().map_err(|e| e.to_string())?;
-    let conn = Connection::open(&state.sqlite_path).map_err(|e| e.to_string())?;
-
-    let saved: String = conn
-        .query_row(
-            "SELECT Value FROM ProgrammerConfig WHERE Key = 'passcode'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or_else(|_| "admin1234".to_string());
-
-    Ok(passcode == saved)
-}
-
-#[tauri::command]
-fn save_app_deployment_config(
-    state: tauri::State<'_, AppState>,
-    passcode: String,
-    enabled_clients: Vec<String>,
-    default_client: String,
-    new_passcode: Option<String>,
-) -> Result<AppDeploymentConfig, String> {
-    if enabled_clients.is_empty() {
-        return Err("At least one client must remain enabled.".to_string());
-    }
-
-    let _guard = state.db_mutex.lock().map_err(|e| e.to_string())?;
-    let conn = Connection::open(&state.sqlite_path).map_err(|e| e.to_string())?;
-
-    let saved_passcode: String = conn
-        .query_row(
-            "SELECT Value FROM ProgrammerConfig WHERE Key = 'passcode'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or_else(|_| "admin1234".to_string());
-
-    if passcode != saved_passcode {
-        return Err("Invalid programmer passcode.".to_string());
-    }
-
-    let final_default = if enabled_clients.contains(&default_client) {
-        default_client
+    if is_transfer_query {
+        transfers = qbxml::query_transfers_from_qb(&ref_trimmed).map_err(|err| {
+            log_to_file(
+                &state.appdata_dir,
+                "datasync_log.txt",
+                &format!("QBSDK Error for RefNumber {}: {}", ref_trimmed, err),
+            );
+            format!("QuickBooks SDK Error: {}", err)
+        })?;
     } else {
-        enabled_clients[0].clone()
+        invoices = qbxml::query_invoices_from_qb(&ref_trimmed, &client).map_err(|err| {
+            log_to_file(
+                &state.appdata_dir,
+                "datasync_log.txt",
+                &format!("QBSDK Error for RefNumber {}: {}", ref_trimmed, err),
+            );
+            format!("QuickBooks SDK Error: {}", err)
+        })?;
+
+        if invoices.is_empty() && client == "MET" {
+            invoices = qbxml::query_sales_orders_from_qb(&ref_trimmed).map_err(|err| {
+                log_to_file(
+                    &state.appdata_dir,
+                    "datasync_log.txt",
+                    &format!("QBSDK SO Error for RefNumber {}: {}", ref_trimmed, err),
+                );
+                format!("QuickBooks SDK Error: {}", err)
+            })?;
+        }
+    }
+
+    let found = if is_transfer_query {
+        !transfers.is_empty()
+    } else {
+        !invoices.is_empty()
     };
 
-    let enabled_json = serde_json::to_string(&enabled_clients).map_err(|e| e.to_string())?;
+    let message = if found {
+        format!(
+            "Loaded {} (Ref #{}) from live QuickBooks Desktop via QBSDK.",
+            form_type, ref_trimmed
+        )
+    } else {
+        format!(
+            "No {} found in QuickBooks for reference number '{}'.",
+            form_type, ref_trimmed
+        )
+    };
 
-    conn.execute(
-        "INSERT OR REPLACE INTO ProgrammerConfig (Key, Value) VALUES ('enabled_clients', ?1)",
-        params![enabled_json],
-    )
-    .map_err(|e| e.to_string())?;
+    log_to_file(&state.appdata_dir, "datasync_log.txt", &message);
 
-    conn.execute(
-        "INSERT OR REPLACE INTO ProgrammerConfig (Key, Value) VALUES ('default_client', ?1)",
-        params![final_default],
-    )
-    .map_err(|e| e.to_string())?;
-
-    if let Some(np) = new_passcode {
-        let trimmed = np.trim();
-        if !trimmed.is_empty() {
-            conn.execute(
-                "INSERT OR REPLACE INTO ProgrammerConfig (Key, Value) VALUES ('passcode', ?1)",
-                params![trimmed],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-    }
-
-    log_to_file(
-        &state.appdata_dir,
-        "app_log.txt",
-        &format!(
-            "Programmer updated enabled_clients={:?}, default_client={}",
-            enabled_clients, final_default
-        ),
-    );
-
-    Ok(AppDeploymentConfig {
-        enabled_clients,
-        default_client: final_default,
+    Ok(DocumentSearchResult {
+        found,
+        source: "QuickBooks Desktop Live (QBSDK)".to_string(),
+        invoices,
+        transfers,
+        history_dr,
+        message,
     })
 }
 
-#[tauri::command]
-fn get_layout_offsets(
-    state: tauri::State<'_, AppState>,
+pub(crate) fn execute_reset_qb_permission_local(state: &AppState) -> Result<String, String> {
+    let _qb_lock = state.qb_mutex.lock().map_err(|e| e.to_string())?;
+    qbxml::reauthorize_quickbooks().map_err(|e| format!("Reauthorization Error: {}", e))?;
+    Ok("If no popup appeared, remove the app manually in QuickBooks → Preferences → Integrated Applications.".to_string())
+}
+
+pub(crate) fn execute_get_layout_offsets_local(
+    state: &AppState,
     layout_key: String,
 ) -> Result<String, String> {
     let _guard = state.db_mutex.lock().map_err(|e| e.to_string())?;
@@ -745,9 +756,8 @@ fn get_layout_offsets(
     Ok(json)
 }
 
-#[tauri::command]
-fn save_layout_offsets(
-    state: tauri::State<'_, AppState>,
+pub(crate) fn execute_save_layout_offsets_local(
+    state: &AppState,
     layout_key: String,
     offsets_json: String,
 ) -> Result<(), String> {
@@ -768,6 +778,397 @@ fn save_layout_offsets(
     Ok(())
 }
 
+// ============================================================================
+// Tauri Commands (Automatically route to Local or Remote Host based on Mode)
+// ============================================================================
+
+#[tauri::command]
+fn get_client_config(
+    state: tauri::State<'_, Arc<AppState>>,
+    client: String,
+) -> Result<ClientConfigResponse, String> {
+    let (mode, host, port) = read_network_settings(&state);
+    if mode == "client" {
+        let mut cfg = lan::remote_get_client_config(&host, port, &client)?;
+        cfg.db_status.accdb_path = format!("Connected to Host Server ({}:{})", host, port);
+        return Ok(cfg);
+    }
+    execute_get_client_config_local(&state, client)
+}
+
+#[tauri::command]
+fn update_series_number(
+    state: tauri::State<'_, Arc<AppState>>,
+    client: String,
+    series_number: i32,
+) -> Result<(), String> {
+    let (mode, host, port) = read_network_settings(&state);
+    if mode == "client" {
+        lan::call_remote_host(
+            &host,
+            port,
+            "update_series_number",
+            json!({ "client": client, "seriesNumber": series_number }),
+            10,
+        )?;
+        return Ok(());
+    }
+    execute_update_series_local(&state, client, series_number)
+}
+
+#[tauri::command]
+fn increment_series_number(
+    state: tauri::State<'_, Arc<AppState>>,
+    client: String,
+) -> Result<i32, String> {
+    let (mode, host, port) = read_network_settings(&state);
+    if mode == "client" {
+        let val = lan::call_remote_host(
+            &host,
+            port,
+            "increment_series_number",
+            json!({ "client": client }),
+            10,
+        )?;
+        return Ok(val.as_i64().unwrap_or(1) as i32);
+    }
+    execute_increment_series_local(&state, client)
+}
+
+#[tauri::command]
+fn update_ac_no_and_date(
+    state: tauri::State<'_, Arc<AppState>>,
+    client: String,
+    ac_no: String,
+    date_issued: String,
+) -> Result<(), String> {
+    let (mode, host, port) = read_network_settings(&state);
+    if mode == "client" {
+        lan::call_remote_host(
+            &host,
+            port,
+            "update_ac_no_and_date",
+            json!({ "client": client, "acNo": ac_no, "dateIssued": date_issued }),
+            10,
+        )?;
+        return Ok(());
+    }
+    execute_update_ac_no_local(&state, client, ac_no, date_issued)
+}
+
+#[tauri::command]
+fn update_signatory(
+    state: tauri::State<'_, Arc<AppState>>,
+    client: String,
+    signatory: SignatoryData,
+) -> Result<(), String> {
+    let (mode, host, port) = read_network_settings(&state);
+    if mode == "client" {
+        lan::call_remote_host(
+            &host,
+            port,
+            "update_signatory",
+            json!({ "client": client, "signatory": signatory }),
+            10,
+        )?;
+        return Ok(());
+    }
+    execute_update_signatory_local(&state, client, signatory)
+}
+
+#[tauri::command]
+fn save_history_dr(
+    state: tauri::State<'_, Arc<AppState>>,
+    details: HistoryDRDetails,
+) -> Result<(), String> {
+    let (mode, host, port) = read_network_settings(&state);
+    if mode == "client" {
+        lan::call_remote_host(
+            &host,
+            port,
+            "save_history_dr",
+            json!({ "details": details }),
+            10,
+        )?;
+        return Ok(());
+    }
+    execute_save_history_dr_local(&state, details)
+}
+
+#[tauri::command]
+async fn search_document(
+    state: tauri::State<'_, Arc<AppState>>,
+    client: String,
+    form_type: String,
+    ref_number: String,
+) -> Result<DocumentSearchResult, String> {
+    let state_arc = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (mode, host, port) = read_network_settings(&state_arc);
+        if mode == "client" {
+            return lan::remote_search_document(&host, port, &client, &form_type, &ref_number);
+        }
+        execute_search_document_local(&state_arc, client, form_type, ref_number)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn reset_qb_permission(state: tauri::State<'_, Arc<AppState>>) -> Result<String, String> {
+    let state_arc = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (mode, host, port) = read_network_settings(&state_arc);
+        if mode == "client" {
+            let val = lan::call_remote_host(&host, port, "reset_qb_permission", json!({}), 20)?;
+            return Ok(val.as_str().unwrap_or("Completed on Host Server.").to_string());
+        }
+        execute_reset_qb_permission_local(&state_arc)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn get_app_deployment_config(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<AppDeploymentConfig, String> {
+    let mut cfg = execute_get_deployment_local(&state)?;
+    if cfg.network_mode == "client" && !cfg.server_host.trim().is_empty() {
+        // Attempt to sync enabled_clients & default_client from the Host Server
+        if let Ok(remote_val) = lan::call_remote_host(
+            &cfg.server_host,
+            cfg.server_port,
+            "get_deployment",
+            json!({}),
+            3,
+        ) {
+            if let Ok(remote_cfg) = serde_json::from_value::<AppDeploymentConfig>(remote_val) {
+                if !remote_cfg.enabled_clients.is_empty() {
+                    cfg.enabled_clients = remote_cfg.enabled_clients;
+                    cfg.default_client = remote_cfg.default_client;
+                }
+            }
+        }
+    }
+    Ok(cfg)
+}
+
+#[tauri::command]
+fn verify_programmer_passcode(
+    state: tauri::State<'_, Arc<AppState>>,
+    passcode: String,
+) -> Result<bool, String> {
+    let _guard = state.db_mutex.lock().map_err(|e| e.to_string())?;
+    let conn = Connection::open(&state.sqlite_path).map_err(|e| e.to_string())?;
+
+    let saved: String = conn
+        .query_row(
+            "SELECT Value FROM ProgrammerConfig WHERE Key = 'passcode'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| "admin1234".to_string());
+
+    Ok(passcode == saved)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn save_app_deployment_config(
+    state: tauri::State<'_, Arc<AppState>>,
+    passcode: String,
+    enabled_clients: Vec<String>,
+    default_client: String,
+    network_mode: String,
+    server_host: String,
+    server_port: u16,
+    new_passcode: Option<String>,
+) -> Result<AppDeploymentConfig, String> {
+    if enabled_clients.is_empty() {
+        return Err("At least one client must remain enabled.".to_string());
+    }
+
+    let valid_mode = match network_mode.as_str() {
+        "host" | "client" | "standalone" => network_mode.clone(),
+        _ => "host".to_string(),
+    };
+    let clean_host = if server_host.trim().is_empty() {
+        "127.0.0.1".to_string()
+    } else {
+        server_host.trim().to_string()
+    };
+    let clean_port = if server_port == 0 { 8787 } else { server_port };
+
+    let mut final_enabled = enabled_clients;
+    let mut final_default = default_client;
+
+    {
+        let _guard = state.db_mutex.lock().map_err(|e| e.to_string())?;
+        let conn = Connection::open(&state.sqlite_path).map_err(|e| e.to_string())?;
+
+        let saved_passcode: String = conn
+            .query_row(
+                "SELECT Value FROM ProgrammerConfig WHERE Key = 'passcode'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|_| "admin1234".to_string());
+
+        if passcode != saved_passcode {
+            return Err("Invalid programmer passcode.".to_string());
+        }
+
+        if !final_enabled.contains(&final_default) {
+            final_default = final_enabled[0].clone();
+        }
+
+        let enabled_json = serde_json::to_string(&final_enabled).map_err(|e| e.to_string())?;
+
+        conn.execute(
+            "INSERT OR REPLACE INTO ProgrammerConfig (Key, Value) VALUES ('enabled_clients', ?1)",
+            params![enabled_json],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.execute(
+            "INSERT OR REPLACE INTO ProgrammerConfig (Key, Value) VALUES ('default_client', ?1)",
+            params![final_default],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.execute(
+            "INSERT OR REPLACE INTO ProgrammerConfig (Key, Value) VALUES ('network_mode', ?1)",
+            params![valid_mode],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.execute(
+            "INSERT OR REPLACE INTO ProgrammerConfig (Key, Value) VALUES ('server_host', ?1)",
+            params![clean_host],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.execute(
+            "INSERT OR REPLACE INTO ProgrammerConfig (Key, Value) VALUES ('server_port', ?1)",
+            params![clean_port.to_string()],
+        )
+        .map_err(|e| e.to_string())?;
+
+        if let Some(np) = new_passcode {
+            let trimmed = np.trim();
+            if !trimmed.is_empty() {
+                conn.execute(
+                    "INSERT OR REPLACE INTO ProgrammerConfig (Key, Value) VALUES ('passcode', ?1)",
+                    params![trimmed],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+
+    if valid_mode == "host" {
+        lan::ensure_lan_server_running(Arc::clone(&state), clean_port);
+    } else if valid_mode == "client" {
+        // Stop local listener if switching out of host mode
+        if let Ok(mut p) = state.active_server_port.lock() {
+            *p = 0;
+        }
+        // Pull enabled_clients from Host Server if reachable
+        if let Ok(remote_val) =
+            lan::call_remote_host(&clean_host, clean_port, "get_deployment", json!({}), 4)
+        {
+            if let Ok(remote_cfg) = serde_json::from_value::<AppDeploymentConfig>(remote_val) {
+                if !remote_cfg.enabled_clients.is_empty() {
+                    final_enabled = remote_cfg.enabled_clients;
+                    final_default = remote_cfg.default_client;
+                }
+            }
+        }
+    } else if let Ok(mut p) = state.active_server_port.lock() {
+        *p = 0;
+    }
+
+    log_to_file(
+        &state.appdata_dir,
+        "app_log.txt",
+        &format!(
+            "Programmer updated mode={}, host={}:{}, enabled_clients={:?}, default_client={}",
+            valid_mode, clean_host, clean_port, final_enabled, final_default
+        ),
+    );
+
+    Ok(AppDeploymentConfig {
+        enabled_clients: final_enabled,
+        default_client: final_default,
+        network_mode: valid_mode,
+        server_host: clean_host,
+        server_port: clean_port,
+        local_ip: lan::detect_local_lan_ip(),
+    })
+}
+
+#[tauri::command]
+async fn test_lan_connection(server_host: String, server_port: u16) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let val = lan::call_remote_host(&server_host, server_port, "ping", json!({}), 4)?;
+        let default_client = val
+            .get("defaultClient")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Unknown");
+        Ok(format!(
+            "Connected to QBSI Host Server at {}:{} (Active Client: {})",
+            server_host.trim(),
+            server_port,
+            default_client
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn get_layout_offsets(
+    state: tauri::State<'_, Arc<AppState>>,
+    layout_key: String,
+) -> Result<String, String> {
+    let (mode, host, port) = read_network_settings(&state);
+    if mode == "client" {
+        if let Ok(val) = lan::call_remote_host(
+            &host,
+            port,
+            "get_layout_offsets",
+            json!({ "layoutKey": layout_key }),
+            5,
+        ) {
+            if let Some(s) = val.as_str() {
+                return Ok(s.to_string());
+            }
+        }
+    }
+    execute_get_layout_offsets_local(&state, layout_key)
+}
+
+#[tauri::command]
+fn save_layout_offsets(
+    state: tauri::State<'_, Arc<AppState>>,
+    layout_key: String,
+    offsets_json: String,
+) -> Result<(), String> {
+    let (mode, host, port) = read_network_settings(&state);
+    if mode == "client" {
+        lan::call_remote_host(
+            &host,
+            port,
+            "save_layout_offsets",
+            json!({ "layoutKey": layout_key, "offsetsJson": offsets_json }),
+            10,
+        )?;
+        return Ok(());
+    }
+    execute_save_layout_offsets_local(&state, layout_key, offsets_json)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let appdata_dir = resolve_appdata_dir();
@@ -777,17 +1178,26 @@ pub fn run() {
         let _ = init_sqlite_schema(&conn);
     }
 
-    let app_state = AppState {
+    let app_state = Arc::new(AppState {
         appdata_dir,
         sqlite_path,
         db_mutex: Mutex::new(()),
-    };
+        qb_mutex: Mutex::new(()),
+        active_server_port: Mutex::new(0),
+    });
+
+    // Start LAN TCP Host Server if configured in "host" mode
+    let (mode, _host, port) = read_network_settings(&app_state);
+    if mode == "host" {
+        lan::ensure_lan_server_running(Arc::clone(&app_state), port);
+    }
 
     tauri::Builder::default()
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
             get_client_config,
             update_series_number,
+            increment_series_number,
             update_ac_no_and_date,
             update_signatory,
             save_history_dr,
@@ -796,6 +1206,7 @@ pub fn run() {
             get_app_deployment_config,
             verify_programmer_passcode,
             save_app_deployment_config,
+            test_lan_connection,
             get_layout_offsets,
             save_layout_offsets,
         ])

@@ -31,6 +31,7 @@ import {
   FormType,
   InvoiceData,
   LayoutOffsetsMap,
+  NetworkMode,
   SignatoryData,
   TransferInventoryData,
 } from "./types";
@@ -38,11 +39,13 @@ import {
   getAppDeploymentConfig,
   getClientConfig,
   getLayoutOffsets,
+  incrementSeriesNumber,
   resetQbPermission,
   saveAppDeploymentConfig,
   saveHistoryDr,
   saveLayoutOffsets,
   searchDocument,
+  testLanConnection,
   updateAcNoAndDate,
   updateSeriesNumber,
   updateSignatory,
@@ -118,16 +121,27 @@ export function App() {
   const [client, setClient] = useState<ClientId>("Enclosure");
   const [formType, setFormType] = useState<FormType>("Sales Invoice");
 
+  // Network / Multi-User LAN State
+  const [networkMode, setNetworkMode] = useState<NetworkMode>("host");
+  const [serverHost, setServerHost] = useState<string>("127.0.0.1");
+  const [serverPort, setServerPort] = useState<number>(8787);
+  const [localIp, setLocalIp] = useState<string>("127.0.0.1");
+
   // Programmer Mode State
   const [progUnlocked, setProgUnlocked] = useState<boolean>(false);
   const [progPasscode, setProgPasscode] = useState<string>("");
   const [progNewPasscode, setProgNewPasscode] = useState<string>("");
   const [progError, setProgError] = useState<string>("");
+  const [progPingStatus, setProgPingStatus] = useState<string>("");
   const [draftEnabledClients, setDraftEnabledClients] = useState<ClientId[]>([
     "Enclosure",
   ]);
   const [draftDefaultClient, setDraftDefaultClient] =
     useState<ClientId>("Enclosure");
+  const [draftNetworkMode, setDraftNetworkMode] =
+    useState<NetworkMode>("host");
+  const [draftServerHost, setDraftServerHost] = useState<string>("127.0.0.1");
+  const [draftServerPort, setDraftServerPort] = useState<string>("8787");
 
   // Series Number
   const [seriesNumber, setSeriesNumber] = useState<number>(1);
@@ -212,7 +226,7 @@ export function App() {
   const currentClientMeta =
     CLIENTS.find((c) => c.id === client) || visibleClients[0] || CLIENTS[0];
 
-  // Load initial deployment configuration (enabled clients & default client)
+  // Load initial deployment configuration (enabled clients, default client, & LAN mode)
   useEffect(() => {
     let mounted = true;
     async function initDeployment() {
@@ -222,6 +236,18 @@ export function App() {
         if (cfg.enabledClients && cfg.enabledClients.length > 0) {
           setEnabledClients(cfg.enabledClients);
           setClient(cfg.defaultClient || cfg.enabledClients[0]);
+        }
+        if (cfg.networkMode) {
+          setNetworkMode(cfg.networkMode);
+        }
+        if (cfg.serverHost) {
+          setServerHost(cfg.serverHost);
+        }
+        if (cfg.serverPort) {
+          setServerPort(cfg.serverPort);
+        }
+        if (cfg.localIp) {
+          setLocalIp(cfg.localIp);
         }
       } catch {
         // Keep default if running outside Tauri
@@ -247,15 +273,19 @@ export function App() {
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabledClients, client]);
+  }, [enabledClients, client, networkMode, serverHost, serverPort]);
 
   const openProgrammerModal = () => {
     setProgUnlocked(false);
     setProgPasscode("");
     setProgNewPasscode("");
     setProgError("");
+    setProgPingStatus("");
     setDraftEnabledClients([...enabledClients]);
     setDraftDefaultClient(client);
+    setDraftNetworkMode(networkMode);
+    setDraftServerHost(serverHost);
+    setDraftServerPort(String(serverPort || 8787));
     progDialogRef.current?.showModal();
   };
 
@@ -310,24 +340,49 @@ export function App() {
     setProgError("");
   };
 
+  const handleTestLanConnection = async () => {
+    setProgError("");
+    setProgPingStatus("Testing connection to Host Server...");
+    const parsedPort = parseInt(draftServerPort.replace(/\D/g, ""), 10) || 8787;
+    try {
+      const msg = await testLanConnection(draftServerHost.trim(), parsedPort);
+      setProgPingStatus(msg);
+    } catch (err) {
+      setProgPingStatus("");
+      setProgError(String(err));
+    }
+  };
+
   const handleSaveProgrammerConfig = async (e: React.FormEvent) => {
     e.preventDefault();
     setProgError("");
+    const parsedPort = parseInt(draftServerPort.replace(/\D/g, ""), 10) || 8787;
     try {
       const updated = await saveAppDeploymentConfig(
         progPasscode,
         draftEnabledClients,
         draftDefaultClient,
+        draftNetworkMode,
+        draftServerHost.trim() || "127.0.0.1",
+        parsedPort,
         progNewPasscode.trim() || undefined
       );
       setEnabledClients(updated.enabledClients);
       setClient(updated.defaultClient);
+      setNetworkMode(updated.networkMode);
+      setServerHost(updated.serverHost);
+      setServerPort(updated.serverPort);
+      if (updated.localIp) {
+        setLocalIp(updated.localIp);
+      }
       progDialogRef.current?.close();
       showToast(
         "success",
-        updated.enabledClients.length === 1
-          ? `Deployment locked to single client: ${updated.defaultClient}. Other clients are now hidden.`
-          : `Deployment updated (${updated.enabledClients.length} clients enabled).`
+        updated.networkMode === "client"
+          ? `Workstation connected to Host Server (${updated.serverHost}:${updated.serverPort}).`
+          : updated.networkMode === "host"
+          ? `Host Server active on ${updated.localIp}:${updated.serverPort} (${updated.enabledClients.length} client(s) enabled).`
+          : `Standalone deployment updated (${updated.enabledClients.length} client(s) enabled).`
       );
     } catch (err) {
       setProgError(String(err));
@@ -376,7 +431,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [client]);
+  }, [client, networkMode, serverHost, serverPort]);
 
   // Load saved layout offsets whenever client or formType changes
   useEffect(() => {
@@ -391,7 +446,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [client, formType]);
+  }, [client, formType, networkMode, serverHost, serverPort]);
 
   const handleUpdateOffset = (
     fieldKey: string,
@@ -626,11 +681,10 @@ export function App() {
       client === "PBS" ||
       client === "IVP"
     ) {
-      const next = seriesNumber + 1;
-      setSeriesNumber(next);
-      setSeriesInputText(formatSeriesNumber(next));
       try {
-        await updateSeriesNumber(client, next);
+        const next = await incrementSeriesNumber(client);
+        setSeriesNumber(next);
+        setSeriesInputText(formatSeriesNumber(next));
         showToast(
           "info",
           `Print dialog completed. Series Number incremented to ${formatSeriesNumber(next)}.`
@@ -745,7 +799,11 @@ export function App() {
           <div className="db-pill" title={dbStatus.accdbPath}>
             <Database size={14} />
             <span>
-              {dbStatus.qbfcAvailable
+              {networkMode === "client"
+                ? `LAN Client → Host (${serverHost}:${serverPort})`
+                : networkMode === "host"
+                ? `Host Server (${localIp}:${serverPort}) • QBSDK Live`
+                : dbStatus.qbfcAvailable
                 ? "QuickBooks Live (QBSDK)"
                 : "QBSDK Bridge Offline"}
             </span>
@@ -1757,6 +1815,173 @@ export function App() {
           </form>
         ) : (
           <form onSubmit={handleSaveProgrammerConfig} className="prog-form">
+            {/* MULTI-USER LAN SERVER / CLIENT ROLE */}
+            <fieldset className="form-fieldset">
+              <legend className="fieldset-legend">
+                Multi-User LAN Mode (Host Server vs Workstation Client)
+              </legend>
+
+              <div className="radio-stack">
+                <div className="radio-item">
+                  <input
+                    id={`${baseId}-net-host`}
+                    type="radio"
+                    name="networkMode"
+                    value="host"
+                    checked={draftNetworkMode === "host"}
+                    onChange={() => {
+                      setDraftNetworkMode("host");
+                      setProgPingStatus("");
+                    }}
+                  />
+                  <label htmlFor={`${baseId}-net-host`}>
+                    <strong>Host / Server PC (QuickBooks Host)</strong> — This
+                    PC runs QuickBooks Desktop and hosts data for other PCs on
+                    LAN IP <code>{localIp}</code>
+                  </label>
+                </div>
+
+                <div className="radio-item">
+                  <input
+                    id={`${baseId}-net-client`}
+                    type="radio"
+                    name="networkMode"
+                    value="client"
+                    checked={draftNetworkMode === "client"}
+                    onChange={() => {
+                      setDraftNetworkMode("client");
+                      setProgPingStatus("");
+                    }}
+                  />
+                  <label htmlFor={`${baseId}-net-client`}>
+                    <strong>Client Workstation PC</strong> — Connects to the
+                    Host / Server PC over LAN (No local QuickBooks needed on
+                    this PC)
+                  </label>
+                </div>
+
+                <div className="radio-item">
+                  <input
+                    id={`${baseId}-net-standalone`}
+                    type="radio"
+                    name="networkMode"
+                    value="standalone"
+                    checked={draftNetworkMode === "standalone"}
+                    onChange={() => {
+                      setDraftNetworkMode("standalone");
+                      setProgPingStatus("");
+                    }}
+                  />
+                  <label htmlFor={`${baseId}-net-standalone`}>
+                    <strong>Standalone Single PC</strong> — Local QuickBooks
+                    only (LAN listener disabled)
+                  </label>
+                </div>
+              </div>
+
+              {draftNetworkMode === "host" && (
+                <div className="lan-config-box">
+                  <div className="lan-ip-banner">
+                    <span>
+                      <strong>This Host Server LAN IP:</strong>{" "}
+                      <code>{localIp}</code> (Enter this IP on Client
+                      Workstation PCs)
+                    </span>
+                  </div>
+                  <div className="field-group">
+                    <label
+                      htmlFor={`${baseId}-host-port`}
+                      className="field-label"
+                    >
+                      Host Listening TCP Port (Default 8787):
+                    </label>
+                    <input
+                      id={`${baseId}-host-port`}
+                      name="serverPort"
+                      type="text"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      className="form-control"
+                      value={draftServerPort}
+                      onChange={(e) => setDraftServerPort(e.target.value)}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {draftNetworkMode === "client" && (
+                <div className="lan-config-box">
+                  <div className="lan-client-grid">
+                    <div className="field-group">
+                      <label
+                        htmlFor={`${baseId}-client-host-ip`}
+                        className="field-label"
+                      >
+                        Host Server LAN IP Address:
+                      </label>
+                      <input
+                        id={`${baseId}-client-host-ip`}
+                        name="serverHost"
+                        type="text"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
+                        className="form-control"
+                        value={draftServerHost}
+                        onChange={(e) => {
+                          setDraftServerHost(e.target.value);
+                          setProgError("");
+                        }}
+                        required
+                      />
+                    </div>
+                    <div className="field-group">
+                      <label
+                        htmlFor={`${baseId}-client-host-port`}
+                        className="field-label"
+                      >
+                        Host Port:
+                      </label>
+                      <input
+                        id={`${baseId}-client-host-port`}
+                        name="serverPort"
+                        type="text"
+                        inputMode="numeric"
+                        pattern="[0-9]*"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
+                        className="form-control"
+                        value={draftServerPort}
+                        onChange={(e) => {
+                          setDraftServerPort(e.target.value);
+                          setProgError("");
+                        }}
+                        required
+                      />
+                    </div>
+                  </div>
+                  <div className="lan-test-row">
+                    <button
+                      type="button"
+                      className="btn-secondary btn-sm"
+                      onClick={handleTestLanConnection}
+                    >
+                      Test Connection to Host Server
+                    </button>
+                    {progPingStatus && (
+                      <span className="lan-ping-ok" role="status">
+                        {progPingStatus}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+            </fieldset>
+
             <p className="dialog-body">
               Uncheck clients to hide them, or click{" "}
               <strong>Lock Only This Client</strong> to hide the client dropdown
