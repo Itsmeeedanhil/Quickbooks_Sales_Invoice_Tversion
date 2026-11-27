@@ -261,11 +261,11 @@ fn init_sqlite_schema(conn: &Connection) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
 
     let _ = conn.execute(
-        "INSERT OR IGNORE INTO ProgrammerConfig (Key, Value) VALUES ('enabled_clients', '[\"Enclosure\",\"FP\",\"PBS\",\"NHC\",\"MET\",\"IVP\",\"MEDILIGHT\"]')",
+        "INSERT OR IGNORE INTO ProgrammerConfig (Key, Value) VALUES ('enabled_clients', '[\"Enclosure\",\"FP\",\"PBS\",\"NHC\",\"MET\",\"IVP\",\"MEDILIGHT\",\"RAC\"]')",
         [],
     );
     let _ = conn.execute(
-        "UPDATE ProgrammerConfig SET Value = '[\"Enclosure\",\"FP\",\"PBS\",\"NHC\",\"MET\",\"IVP\",\"MEDILIGHT\"]' WHERE Key = 'enabled_clients' AND Value = '[\"Enclosure\",\"FP\",\"PBS\",\"NHC\",\"MET\",\"IVP\"]'",
+        "UPDATE ProgrammerConfig SET Value = '[\"Enclosure\",\"FP\",\"PBS\",\"NHC\",\"MET\",\"IVP\",\"MEDILIGHT\",\"RAC\"]' WHERE Key = 'enabled_clients' AND Value IN ('[\"Enclosure\",\"FP\",\"PBS\",\"NHC\",\"MET\",\"IVP\"]', '[\"Enclosure\",\"FP\",\"PBS\",\"NHC\",\"MET\",\"IVP\",\"MEDILIGHT\"]')",
         [],
     );
     let _ = conn.execute(
@@ -289,7 +289,7 @@ fn init_sqlite_schema(conn: &Connection) -> Result<(), String> {
         [],
     );
 
-    for client in ["Enclosure", "FP", "PBS", "IVP", "MET", "NHC", "MEDILIGHT"] {
+    for client in ["Enclosure", "FP", "PBS", "IVP", "MET", "NHC", "MEDILIGHT", "RAC"] {
         let _ = conn.execute(
             "INSERT OR IGNORE INTO SeriesNumber (Client, Series) VALUES (?1, 1)",
             params![client],
@@ -356,7 +356,7 @@ pub(crate) fn execute_get_deployment_local(
             |r| r.get(0),
         )
         .unwrap_or_else(|_| {
-            "[\"Enclosure\",\"FP\",\"PBS\",\"NHC\",\"MET\",\"IVP\",\"MEDILIGHT\"]".to_string()
+            "[\"Enclosure\",\"FP\",\"PBS\",\"NHC\",\"MET\",\"IVP\",\"MEDILIGHT\",\"RAC\"]".to_string()
         });
 
     let mut enabled_clients: Vec<String> = serde_json::from_str(&enabled_json)
@@ -717,7 +717,7 @@ pub(crate) fn execute_search_document_local(
             format!("QuickBooks SDK Error: {}", err)
         })?;
 
-        if invoices.is_empty() && client == "MET" {
+        if invoices.is_empty() && (client == "MET" || client == "RAC") {
             invoices = qbxml::query_sales_orders_from_qb(&ref_trimmed).map_err(|err| {
                 log_to_file(
                     &state.appdata_dir,

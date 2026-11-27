@@ -102,6 +102,12 @@ const CLIENTS: { id: ClientId; label: string; subtitle: string; forms: FormType[
     subtitle: "Medilight Incorporated (Sales Invoice)",
     forms: ["Sales Invoice"],
   },
+  {
+    id: "RAC",
+    label: "RAC",
+    subtitle: "RAC Experts Information Technology Inc.",
+    forms: ["Sales Invoice", "Delivery Receipt", "Collection Receipt"],
+  },
 ];
 
 export function App() {
@@ -116,6 +122,7 @@ export function App() {
     "MET",
     "IVP",
     "MEDILIGHT",
+    "RAC",
   ]);
 
   // Active Client & Form
@@ -724,6 +731,7 @@ export function App() {
       client === "Enclosure" ||
       client === "FP" ||
       client === "PBS" ||
+      client === "RAC" ||
       client === "IVP"
     ) {
       try {
@@ -777,15 +785,16 @@ export function App() {
   };
 
   const supportsSeriesNumber =
-    client === "Enclosure" || client === "FP" || client === "PBS";
+    client === "Enclosure" || client === "FP" || client === "PBS" || client === "RAC";
   const supportsPermitFields =
-    client === "Enclosure" || client === "FP" || client === "PBS";
+    client === "Enclosure" || client === "FP" || client === "PBS" || client === "RAC";
   const isDeliveryReceipt = formType === "Delivery Receipt";
   const isPreprintedClient =
     client === "NHC" ||
     client === "MET" ||
     client === "IVP" ||
-    client === "MEDILIGHT";
+    client === "MEDILIGHT" ||
+    (client === "RAC" && formType === "Collection Receipt");
 
   return (
     <div className="qbsi-app">
@@ -1203,13 +1212,13 @@ export function App() {
               />
             </div>
 
-            {/* BIR Permit No & Date Issued (Enclosure, FP, PBS) */}
+            {/* BIR Permit No & Date Issued (Enclosure, FP, PBS, RAC) */}
             {supportsPermitFields && (
               <div className="permit-box">
                 <div className="two-col-grid">
                   <div className="field-group">
                     <label htmlFor={`${baseId}-acno`} className="field-label">
-                      {client === "Enclosure" ? "BIR Permit No:" : "BIR Per No:"}
+                      {client === "Enclosure" || client === "RAC" ? "BIR Permit No:" : "BIR Per No:"}
                     </label>
                     <input
                       id={`${baseId}-acno`}
@@ -1503,7 +1512,7 @@ export function App() {
                     <label htmlFor={`${baseId}-ewt1`}>Less EWT (1%) ?</label>
                   </div>
 
-                  {(client === "Enclosure" || client === "MEDILIGHT") && (
+                  {(client === "Enclosure" || client === "MEDILIGHT" || client === "RAC") && (
                     <>
                       <div className="checkbox-row">
                         <input
@@ -1540,7 +1549,7 @@ export function App() {
                         />
                       </div>
 
-                      {client === "Enclosure" && (
+                      {(client === "Enclosure" || client === "RAC") && (
                         <div className="checkbox-row" style={{ marginTop: 6 }}>
                           <input
                             id={`${baseId}-enc-reprint`}

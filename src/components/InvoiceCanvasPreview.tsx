@@ -324,9 +324,14 @@ export const InvoiceCanvasPreview: React.FC<PreviewProps> = (props) => {
   const inv = invoices[0];
 
   // =========================================================================
-  // 1. ENCLOSURE / FP / PBS STANDARD BORDERED SALES INVOICE (850 x 1100)
+  // 1. ENCLOSURE / FP / PBS / RAC STANDARD BORDERED FORM (850 x 1100)
   // =========================================================================
-  if (client === "Enclosure" || client === "FP" || client === "PBS") {
+  if (
+    client === "Enclosure" ||
+    client === "FP" ||
+    client === "PBS" ||
+    (client === "RAC" && formType !== "Collection Receipt")
+  ) {
     if (!inv) return null;
 
     const { rows, zeroRatedSalesTotal, vatExemptSalesTotal } = processStandardLineItems(
@@ -358,11 +363,11 @@ export const InvoiceCanvasPreview: React.FC<PreviewProps> = (props) => {
     // EWT Calculation
     let ewtAmount = 0;
     const parsedManual = parseFloat(manualEwtAmount);
-    if (client === "Enclosure" && !isNaN(parsedManual) && parsedManual > 0) {
+    if ((client === "Enclosure" || client === "RAC") && !isNaN(parsedManual) && parsedManual > 0) {
       ewtAmount = parsedManual;
     } else if (lessEwt1) {
       ewtAmount = amountNetVat * 0.01;
-    } else if (client === "Enclosure" && lessEwt2) {
+    } else if ((client === "Enclosure" || client === "RAC") && lessEwt2) {
       ewtAmount = amountNetVat * 0.02;
     }
 
@@ -372,8 +377,9 @@ export const InvoiceCanvasPreview: React.FC<PreviewProps> = (props) => {
     const isFP = client === "FP";
     const isPBS = client === "PBS";
     const isEnclosure = client === "Enclosure";
+    const isRAC = client === "RAC";
 
-    const xStart = isEnclosure ? 25 : 50;
+    const xStart = isEnclosure || isRAC ? 25 : 50;
     const yStart = 40;
     const maxWidth = 750;
     const yStartDetails = 180;
@@ -398,28 +404,36 @@ export const InvoiceCanvasPreview: React.FC<PreviewProps> = (props) => {
       ? "/resources/logo-enclosure.jpg"
       : isFP
       ? "/resources/future-perfect-logo2.png"
-      : "/resources/logo-plan-b.jpg";
+      : isPBS
+      ? "/resources/logo-plan-b.jpg"
+      : "";
 
     const companyName = isEnclosure
       ? "ENCLOSURE SYSTEMS SPECIALISTS, INC."
       : isFP
       ? "FP Philippines, Inc."
-      : "PLAN B SOLUTIONS INC.";
+      : isPBS
+      ? "PLAN B SOLUTIONS INC."
+      : "RAC EXPERTS INFORMATION TECHNOLOGY INC.";
 
     const companyAddress = isEnclosure
       ? "Warehouse 1-B Narra Bldg., 2276 Chino Roces Ave. Ext.,\nMagallanes 1232, City of Makati, NCR, Fourth District, Philippines"
       : isFP
       ? "Unit 1407B, 88 Corporate Center, Sedeño cor. Valero St., \n Makati City, Philippines\n(+632) 8856 9197\nfinance@futureperfect.com"
-      : "Rm. 217-A Narra Bldg., 2276 Chino Roces Ave. Extn., Magallanes 1232\nCity of Makati, NCR, Fourth District, Philippines";
+      : isPBS
+      ? "Rm. 217-A Narra Bldg., 2276 Chino Roces Ave. Extn., Magallanes 1232\nCity of Makati, NCR, Fourth District, Philippines"
+      : "Unit 601, Artex Building, 435 Juan Luna St, Binondo, Manila Philippines";
 
     const companyTIN = isEnclosure
       ? "VAT REG. TIN: 004-661-469-00000"
       : isFP
       ? "TIN #: 406 794 995 000"
-      : "VAT REG. TIN: 010-044-372-00000";
+      : isPBS
+      ? "VAT REG. TIN: 010-044-372-00000"
+      : "VAT REG. TIN: 0000";
 
     const customerDisplay =
-      isEnclosure && businessStyle.trim() !== ""
+      (isEnclosure || isRAC) && businessStyle.trim() !== ""
         ? businessStyle
         : inv.customerName || "";
 
@@ -431,7 +445,7 @@ export const InvoiceCanvasPreview: React.FC<PreviewProps> = (props) => {
       inv.billAddress5,
     ].filter((p) => p && p.trim() !== "");
 
-    const formattedAddress = isEnclosure
+    const formattedAddress = isEnclosure || isRAC
       ? addressParts.join(" ")
       : addressParts.slice(0, 2).join("\n");
 
@@ -459,18 +473,20 @@ export const InvoiceCanvasPreview: React.FC<PreviewProps> = (props) => {
           }}
         >
           {/* Logo */}
-          <img
-            src={logoSrc}
-            alt={`${client} logo`}
-            style={{
-              position: "absolute",
-              left: xStart - 5,
-              top: 45,
-              width: 150,
-              height: 80,
-              objectFit: "contain",
-            }}
-          />
+          {logoSrc && (
+            <img
+              src={logoSrc}
+              alt={`${client} logo`}
+              style={{
+                position: "absolute",
+                left: xStart - 5,
+                top: 45,
+                width: 150,
+                height: 80,
+                objectFit: "contain",
+              }}
+            />
+          )}
 
           {/* Company Header */}
           <div
@@ -526,7 +542,7 @@ export const InvoiceCanvasPreview: React.FC<PreviewProps> = (props) => {
             {companyTIN}
           </div>
 
-          {/* INVOICE & SERIES NO */}
+          {/* INVOICE / DELIVERY RECEIPT & SERIES NO */}
           <div
             style={{
               position: "absolute",
@@ -536,7 +552,7 @@ export const InvoiceCanvasPreview: React.FC<PreviewProps> = (props) => {
               fontWeight: 700,
             }}
           >
-            INVOICE
+            {formType === "Delivery Receipt" ? "DELIVERY RECEIPT" : "INVOICE"}
           </div>
           <div
             style={{
@@ -679,7 +695,7 @@ export const InvoiceCanvasPreview: React.FC<PreviewProps> = (props) => {
           </div>
 
           {/* Extra Fields Row */}
-          {isEnclosure && (
+          {(isEnclosure || isRAC) && (
             <>
               <div
                 style={{
@@ -1888,9 +1904,9 @@ export const InvoiceCanvasPreview: React.FC<PreviewProps> = (props) => {
   }
 
   // =========================================================================
-  // 4. IVP — COLLECTION RECEIPT (850 x 1100)
+  // 4. IVP / RAC — COLLECTION RECEIPT (850 x 1100)
   // =========================================================================
-  if (client === "IVP") {
+  if (client === "IVP" || (client === "RAC" && formType === "Collection Receipt")) {
     if (!inv) return null;
 
     const payee = inv.customerName || "";
