@@ -3,12 +3,10 @@ import {
   AppDeploymentConfig,
   ClientConfigResponse,
   ClientId,
-  DiscoveredHostInfo,
   DocumentSearchResult,
   FormType,
   HistoryDRDetails,
   LayoutOffsetsMap,
-  NetworkMode,
   SignatoryData,
 } from "../types";
 
@@ -68,39 +66,13 @@ export async function saveAppDeploymentConfig(
   passcode: string,
   enabledClients: ClientId[],
   defaultClient: ClientId,
-  networkMode: NetworkMode,
-  serverHost: string,
-  serverPort: number,
   newPasscode?: string
 ): Promise<AppDeploymentConfig> {
   return await invoke<AppDeploymentConfig>("save_app_deployment_config", {
     passcode,
     enabledClients,
     defaultClient,
-    networkMode,
-    serverHost,
-    serverPort,
     newPasscode: newPasscode || null,
-  });
-}
-
-export async function testLanConnection(
-  serverHost: string,
-  serverPort: number
-): Promise<string> {
-  return await invoke<string>("test_lan_connection", {
-    serverHost,
-    serverPort,
-  });
-}
-
-export async function autoFindLanHost(
-  preferredPort: number,
-  saveForClient: boolean
-): Promise<DiscoveredHostInfo> {
-  return await invoke<DiscoveredHostInfo>("auto_find_lan_host", {
-    preferredPort,
-    saveForClient,
   });
 }
 

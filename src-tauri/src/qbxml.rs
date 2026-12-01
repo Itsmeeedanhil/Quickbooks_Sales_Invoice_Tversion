@@ -2,35 +2,92 @@ use crate::{InvoiceData, InvoiceLineItem, TransferInventoryData, TransferInvento
 use chrono::NaiveDate;
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
+use std::sync::{mpsc, OnceLock};
+use std::thread;
+use std::time::Duration;
 use windows::core::{BSTR, GUID, HSTRING, PCWSTR};
 use windows::Win32::System::Com::{
-    CLSIDFromProgID, CoCreateInstance, CoInitializeEx, CoUninitialize, IDispatch,
-    CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, DISPATCH_METHOD,
-    DISPPARAMS,
+    CLSIDFromProgID, CoCreateInstance, CoInitializeEx, IDispatch, CLSCTX_INPROC_SERVER,
+    CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, DISPATCH_METHOD, DISPPARAMS,
 };
 use windows::Win32::System::Variant::{
     VariantClear, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BSTR, VT_EMPTY, VT_I4,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+};
 
-struct ComGuard;
-impl ComGuard {
-    fn new() -> Result<Self, String> {
-        unsafe {
-            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            if hr.is_err() && hr.0 != 1 {
-                // S_FALSE (1) means already initialized on this thread
-                return Err(format!("Failed to initialize COM: {:?}", hr));
-            }
+// ============================================================================
+// Dedicated Persistent Windows STA COM Worker Thread
+// ============================================================================
+// QBXMLRP2 (qbxmlrp2.dll) is a Single-Threaded Apartment (STA) COM component
+// that communicates with QuickBooks Desktop over Windows IPC/LRPC. Calling
+// CoInitializeEx(STA) + CoUninitialize() repeatedly on random Tokio or TCP
+// worker threads without a Windows message pump causes QuickBooks Desktop to
+// crash with Unrecoverable Error (e.g. 30674 10300) during/after teardown.
+//
+// Routing all QuickBooks calls onto ONE long-lived STA thread that initializes
+// COM once and pumps Windows messages keeps QuickBooks Desktop completely stable.
+
+type StaJob = Box<dyn FnOnce() + Send + 'static>;
+
+static QB_STA_TX: OnceLock<mpsc::Sender<StaJob>> = OnceLock::new();
+
+fn pump_sta_messages() {
+    unsafe {
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
-        Ok(ComGuard)
     }
 }
-impl Drop for ComGuard {
-    fn drop(&mut self) {
-        unsafe {
-            CoUninitialize();
-        }
-    }
+
+fn get_sta_sender() -> &'static mpsc::Sender<StaJob> {
+    QB_STA_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<StaJob>();
+        thread::Builder::new()
+            .name("qb-sta-worker".to_string())
+            .spawn(move || {
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                }
+                loop {
+                    pump_sta_messages();
+                    match rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(job) => {
+                            pump_sta_messages();
+                            job();
+                            pump_sta_messages();
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            pump_sta_messages();
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+            .expect("Failed to spawn QuickBooks STA COM worker thread");
+        tx
+    })
+}
+
+fn run_on_sta_thread<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    let (res_tx, res_rx) = mpsc::sync_channel::<Result<T, String>>(1);
+    let tx = get_sta_sender();
+    tx.send(Box::new(move || {
+        let result = f();
+        let _ = res_tx.send(result);
+    }))
+    .map_err(|_| "QuickBooks STA worker thread is unavailable.".to_string())?;
+
+    res_rx
+        .recv()
+        .map_err(|_| "QuickBooks STA worker thread terminated unexpectedly.".to_string())?
 }
 
 fn make_bstr_variant(s: &str) -> VARIANT {
@@ -126,15 +183,14 @@ unsafe fn invoke_dispatch(
 }
 
 struct QbSession {
-    disp: IDispatch,
+    disp: Option<IDispatch>,
     ticket: Option<String>,
     connected: bool,
-    _com: ComGuard,
 }
 
 impl QbSession {
     fn open(app_name: &str, single_user: bool) -> Result<Self, String> {
-        let com = ComGuard::new()?;
+        pump_sta_messages();
         unsafe {
             let prog_id_2 = HSTRING::from("QBXMLRP2.RequestProcessor.2");
             let prog_id_1 = HSTRING::from("QBXMLRP2.RequestProcessor");
@@ -166,6 +222,8 @@ impl QbSession {
                 invoke_dispatch(&disp, "OpenConnection", &mut open_args)?;
             }
 
+            pump_sta_messages();
+
             // 0 = qbFileOpenSingleUser, 2 = qbFileOpenDoNotCare
             let file_mode = if single_user { 0 } else { 2 };
             let mut begin_args = [make_bstr_variant(""), make_i4_variant(file_mode)];
@@ -173,42 +231,59 @@ impl QbSession {
                 Ok(t) => t,
                 Err(e) => {
                     let _ = invoke_dispatch(&disp, "CloseConnection", &mut []);
+                    pump_sta_messages();
                     return Err(e);
                 }
             };
 
+            pump_sta_messages();
+
             Ok(QbSession {
-                disp,
+                disp: Some(disp),
                 ticket: Some(ticket),
                 connected: true,
-                _com: com,
             })
         }
     }
 
     fn process_request(&self, request_xml: &str) -> Result<String, String> {
+        let disp = self
+            .disp
+            .as_ref()
+            .ok_or_else(|| "QuickBooks COM object is not initialized.".to_string())?;
         let ticket = self
             .ticket
             .as_ref()
             .ok_or_else(|| "No active QuickBooks session ticket.".to_string())?;
-        unsafe {
+        pump_sta_messages();
+        let res = unsafe {
             let mut args = [make_bstr_variant(ticket), make_bstr_variant(request_xml)];
-            invoke_dispatch(&self.disp, "ProcessRequest", &mut args)
-        }
+            invoke_dispatch(disp, "ProcessRequest", &mut args)
+        };
+        pump_sta_messages();
+        res
     }
 }
 
 impl Drop for QbSession {
     fn drop(&mut self) {
         unsafe {
-            if let Some(ref t) = self.ticket {
-                let mut args = [make_bstr_variant(t)];
-                let _ = invoke_dispatch(&self.disp, "EndSession", &mut args);
-            }
-            if self.connected {
-                let _ = invoke_dispatch(&self.disp, "CloseConnection", &mut []);
+            if let Some(ref disp) = self.disp {
+                if let Some(t) = self.ticket.take() {
+                    let mut args = [make_bstr_variant(&t)];
+                    let _ = invoke_dispatch(disp, "EndSession", &mut args);
+                    pump_sta_messages();
+                }
+                if self.connected {
+                    self.connected = false;
+                    let _ = invoke_dispatch(disp, "CloseConnection", &mut []);
+                    pump_sta_messages();
+                }
             }
         }
+        // Release IDispatch explicitly and drain any pending STA COM teardown messages
+        let _ = self.disp.take();
+        pump_sta_messages();
     }
 }
 
@@ -387,31 +462,58 @@ fn fetch_uom_abbreviation(session: &QbSession, uom_list_id: &str) -> String {
 }
 
 // ============================================================================
-// Public QBXML Query Functions
+// Public QBXML Query Functions (All executed on the dedicated STA COM thread)
 // ============================================================================
 
 pub fn reauthorize_quickbooks() -> Result<(), String> {
-    let ticks = chrono::Local::now().timestamp_millis();
-    let app_name = format!("Quickbooks Collection Receipt {}", ticks);
-    let _session = QbSession::open(&app_name, true)?;
-    Ok(())
+    run_on_sta_thread(|| {
+        let ticks = chrono::Local::now().timestamp_millis();
+        let app_name = format!("Quickbooks Collection Receipt {}", ticks);
+        let _session = QbSession::open(&app_name, true)?;
+        Ok(())
+    })
 }
 
-pub fn query_invoices_from_qb(ref_number: &str, client: &str) -> Result<Vec<InvoiceData>, String> {
-    let app_name = if client == "IVP" {
-        "Quickbooks Collection Receipt v3"
-    } else {
-        "QBSI"
-    };
-    let session = QbSession::open(app_name, false)?;
+pub fn query_invoices_from_qb(
+    ref_number: &str,
+    client: &str,
+    fallback_to_sales_order: bool,
+) -> Result<Vec<InvoiceData>, String> {
+    let ref_owned = ref_number.to_string();
+    let client_owned = client.to_string();
 
+    run_on_sta_thread(move || {
+        let app_name = if client_owned == "IVP" {
+            "Quickbooks Collection Receipt v3"
+        } else {
+            "QBSI"
+        };
+        let session = QbSession::open(app_name, false)?;
+
+        let invoices = query_invoices_in_session(&session, &ref_owned)?;
+        if !invoices.is_empty() || !fallback_to_sales_order {
+            return Ok(invoices);
+        }
+
+        // Reuse the SAME QuickBooks session for Sales Order fallback instead of
+        // rapidly closing and reopening COM sessions back-to-back.
+        query_sales_orders_in_session(&session, &ref_owned)
+    })
+}
+
+fn query_invoices_in_session(
+    session: &QbSession,
+    ref_number: &str,
+) -> Result<Vec<InvoiceData>, String> {
+    // Use exact <RefNumber> indexed lookup instead of StartsWith prefix scan,
+    // and omit unused <IncludeLinkedTxns> to prevent QuickBooks Desktop from
+    // serializing hundreds of matching invoices & linked payments on live servers.
     let req = format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?><?qbxml version=\"13.0\"?>\
-         <QBXML><QBXMLMsgsRq onError=\"stopOnError\">\
+         <QBXML><QBXMLMsgsRq onError=\"continueOnError\">\
          <InvoiceQueryRq>\
-         <RefNumberFilter><MatchCriterion>StartsWith</MatchCriterion><RefNumber>{}</RefNumber></RefNumberFilter>\
+         <RefNumber>{}</RefNumber>\
          <IncludeLineItems>true</IncludeLineItems>\
-         <IncludeLinkedTxns>true</IncludeLinkedTxns>\
          <OwnerID>0</OwnerID>\
          </InvoiceQueryRq>\
          </QBXMLMsgsRq></QBXML>",
@@ -429,7 +531,7 @@ pub fn query_invoices_from_qb(ref_number: &str, client: &str) -> Result<Vec<Invo
         }
 
         let cust_list_id = get_nested_xml_tag(inv_block, "CustomerRef", "ListID");
-        let mut custom_fields = fetch_customer_custom_fields(&session, &cust_list_id);
+        let mut custom_fields = fetch_customer_custom_fields(session, &cust_list_id);
 
         for ext in get_all_xml_blocks(inv_block, "DataExtRet") {
             let name = get_xml_tag(ext, "DataExtName");
@@ -470,7 +572,7 @@ pub fn query_invoices_from_qb(ref_number: &str, client: &str) -> Result<Vec<Invo
             if !uom_list_id.is_empty() {
                 let abbr = uom_cache
                     .entry(uom_list_id.clone())
-                    .or_insert_with(|| fetch_uom_abbreviation(&session, &uom_list_id))
+                    .or_insert_with(|| fetch_uom_abbreviation(session, &uom_list_id))
                     .clone();
                 if !abbr.is_empty() {
                     final_uom = abbr;
@@ -551,14 +653,15 @@ pub fn query_invoices_from_qb(ref_number: &str, client: &str) -> Result<Vec<Invo
     Ok(invoices)
 }
 
-pub fn query_sales_orders_from_qb(ref_number: &str) -> Result<Vec<InvoiceData>, String> {
-    let session = QbSession::open("QBSI", false)?;
-
+fn query_sales_orders_in_session(
+    session: &QbSession,
+    ref_number: &str,
+) -> Result<Vec<InvoiceData>, String> {
     let req = format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?><?qbxml version=\"13.0\"?>\
-         <QBXML><QBXMLMsgsRq onError=\"stopOnError\">\
+         <QBXML><QBXMLMsgsRq onError=\"continueOnError\">\
          <SalesOrderQueryRq>\
-         <RefNumberFilter><MatchCriterion>StartsWith</MatchCriterion><RefNumber>{}</RefNumber></RefNumberFilter>\
+         <RefNumber>{}</RefNumber>\
          <IncludeLineItems>true</IncludeLineItems>\
          <OwnerID>0</OwnerID>\
          </SalesOrderQueryRq>\
@@ -600,7 +703,7 @@ pub fn query_sales_orders_from_qb(ref_number: &str) -> Result<Vec<InvoiceData>, 
             if !uom_list_id.is_empty() {
                 let abbr = uom_cache
                     .entry(uom_list_id.clone())
-                    .or_insert_with(|| fetch_uom_abbreviation(&session, &uom_list_id))
+                    .or_insert_with(|| fetch_uom_abbreviation(session, &uom_list_id))
                     .clone();
                 if !abbr.is_empty() {
                     final_uom = abbr;
@@ -652,122 +755,126 @@ pub fn query_sales_orders_from_qb(ref_number: &str) -> Result<Vec<InvoiceData>, 
 }
 
 pub fn query_transfers_from_qb(ref_number: &str) -> Result<Vec<TransferInventoryData>, String> {
-    let session = QbSession::open("QBSI", false)?;
+    let ref_owned = ref_number.to_string();
 
-    let req = format!(
-        "<?xml version=\"1.0\" encoding=\"utf-8\"?><?qbxml version=\"13.0\"?>\
-         <QBXML><QBXMLMsgsRq onError=\"continueOnError\">\
-         <TransferInventoryQueryRq>\
-         <RefNumberFilter><MatchCriterion>StartsWith</MatchCriterion><RefNumber>{}</RefNumber></RefNumberFilter>\
-         <IncludeLineItems>true</IncludeLineItems>\
-         </TransferInventoryQueryRq>\
-         </QBXMLMsgsRq></QBXML>",
-        xml_escape(ref_number)
-    );
+    run_on_sta_thread(move || {
+        let session = QbSession::open("QBSI", false)?;
 
-    let resp = session.process_request(&req)?;
-    let mut transfers = Vec::new();
+        let req = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><?qbxml version=\"13.0\"?>\
+             <QBXML><QBXMLMsgsRq onError=\"continueOnError\">\
+             <TransferInventoryQueryRq>\
+             <RefNumber>{}</RefNumber>\
+             <IncludeLineItems>true</IncludeLineItems>\
+             </TransferInventoryQueryRq>\
+             </QBXMLMsgsRq></QBXML>",
+            xml_escape(&ref_owned)
+        );
 
-    for ti_block in get_all_xml_blocks(&resp, "TransferInventoryRet") {
-        let found_ref = get_xml_tag(ti_block, "RefNumber");
-        if !found_ref.eq_ignore_ascii_case(ref_number) {
-            continue;
-        }
+        let resp = session.process_request(&req)?;
+        let mut transfers = Vec::new();
 
-        let site_list_id = get_nested_xml_tag(ti_block, "ToInventorySiteRef", "ListID");
-        let mut lines = Vec::new();
+        for ti_block in get_all_xml_blocks(&resp, "TransferInventoryRet") {
+            let found_ref = get_xml_tag(ti_block, "RefNumber");
+            if !found_ref.eq_ignore_ascii_case(&ref_owned) {
+                continue;
+            }
 
-        for line_block in get_all_xml_blocks(ti_block, "TransferInventoryLineRet") {
-            let item_id = get_nested_xml_tag(line_block, "ItemRef", "ListID");
-            let qty = parse_f64(&get_xml_tag(line_block, "QuantityTransferred"));
-            lines.push(TransferInventoryLineData {
-                item_ref_list_id: item_id,
-                quantity_transfer: qty,
-                site_list_id: site_list_id.clone(),
-                ..Default::default()
+            let site_list_id = get_nested_xml_tag(ti_block, "ToInventorySiteRef", "ListID");
+            let mut lines = Vec::new();
+
+            for line_block in get_all_xml_blocks(ti_block, "TransferInventoryLineRet") {
+                let item_id = get_nested_xml_tag(line_block, "ItemRef", "ListID");
+                let qty = parse_f64(&get_xml_tag(line_block, "QuantityTransferred"));
+                lines.push(TransferInventoryLineData {
+                    item_ref_list_id: item_id,
+                    quantity_transfer: qty,
+                    site_list_id: site_list_id.clone(),
+                    ..Default::default()
+                });
+            }
+
+            transfers.push(TransferInventoryData {
+                txn_id: get_xml_tag(ti_block, "TxnID"),
+                ref_number: found_ref,
+                txn_date: format_qb_date(&get_xml_tag(ti_block, "TxnDate")),
+                lines,
             });
         }
 
-        transfers.push(TransferInventoryData {
-            txn_id: get_xml_tag(ti_block, "TxnID"),
-            ref_number: found_ref,
-            txn_date: format_qb_date(&get_xml_tag(ti_block, "TxnDate")),
-            lines,
-        });
-    }
+        // Resolve item details, UOMs, and site addresses
+        for tr in &mut transfers {
+            for line in &mut tr.lines {
+                if !line.item_ref_list_id.is_empty() {
+                    let item_req = format!(
+                        "<?xml version=\"1.0\" encoding=\"utf-8\"?><?qbxml version=\"13.0\"?>\
+                         <QBXML><QBXMLMsgsRq onError=\"continueOnError\">\
+                         <ItemInventoryQueryRq><ListID>{}</ListID></ItemInventoryQueryRq>\
+                         </QBXMLMsgsRq></QBXML>",
+                        xml_escape(&line.item_ref_list_id)
+                    );
+                    if let Ok(item_resp) = session.process_request(&item_req) {
+                        if let Some(item_block) =
+                            get_all_xml_blocks(&item_resp, "ItemInventoryRet").first()
+                        {
+                            line.sales_price = parse_f64(&get_xml_tag(item_block, "SalesPrice"));
+                            line.item_description = get_xml_tag(item_block, "SalesDesc");
+                            line.average_cost = parse_f64(&get_xml_tag(item_block, "AverageCost"));
+                            line.amount = line.quantity_transfer * line.average_cost;
 
-    // Resolve item details, UOMs, and site addresses
-    for tr in &mut transfers {
-        for line in &mut tr.lines {
-            if !line.item_ref_list_id.is_empty() {
-                let item_req = format!(
-                    "<?xml version=\"1.0\" encoding=\"utf-8\"?><?qbxml version=\"13.0\"?>\
-                     <QBXML><QBXMLMsgsRq onError=\"continueOnError\">\
-                     <ItemInventoryQueryRq><ListID>{}</ListID></ItemInventoryQueryRq>\
-                     </QBXMLMsgsRq></QBXML>",
-                    xml_escape(&line.item_ref_list_id)
-                );
-                if let Ok(item_resp) = session.process_request(&item_req) {
-                    if let Some(item_block) =
-                        get_all_xml_blocks(&item_resp, "ItemInventoryRet").first()
-                    {
-                        line.sales_price = parse_f64(&get_xml_tag(item_block, "SalesPrice"));
-                        line.item_description = get_xml_tag(item_block, "SalesDesc");
-                        line.average_cost = parse_f64(&get_xml_tag(item_block, "AverageCost"));
-                        line.amount = line.quantity_transfer * line.average_cost;
-
-                        let uom_id =
-                            get_nested_xml_tag(item_block, "UnitOfMeasureSetRef", "ListID");
-                        if !uom_id.is_empty() {
-                            let uom_req = format!(
-                                "<?xml version=\"1.0\" encoding=\"utf-8\"?><?qbxml version=\"13.0\"?>\
-                                 <QBXML><QBXMLMsgsRq onError=\"continueOnError\">\
-                                 <UnitOfMeasureSetQueryRq><ListID>{}</ListID></UnitOfMeasureSetQueryRq>\
-                                 </QBXMLMsgsRq></QBXML>",
-                                xml_escape(&uom_id)
-                            );
-                            if let Ok(uom_resp) = session.process_request(&uom_req) {
-                                if let Some(uom_block) =
-                                    get_all_xml_blocks(&uom_resp, "UnitOfMeasureSetRet").first()
-                                {
-                                    line.base_unit_name =
-                                        get_nested_xml_tag(uom_block, "BaseUnit", "Name");
+                            let uom_id =
+                                get_nested_xml_tag(item_block, "UnitOfMeasureSetRef", "ListID");
+                            if !uom_id.is_empty() {
+                                let uom_req = format!(
+                                    "<?xml version=\"1.0\" encoding=\"utf-8\"?><?qbxml version=\"13.0\"?>\
+                                     <QBXML><QBXMLMsgsRq onError=\"continueOnError\">\
+                                     <UnitOfMeasureSetQueryRq><ListID>{}</ListID></UnitOfMeasureSetQueryRq>\
+                                     </QBXMLMsgsRq></QBXML>",
+                                    xml_escape(&uom_id)
+                                );
+                                if let Ok(uom_resp) = session.process_request(&uom_req) {
+                                    if let Some(uom_block) =
+                                        get_all_xml_blocks(&uom_resp, "UnitOfMeasureSetRet").first()
+                                    {
+                                        line.base_unit_name =
+                                            get_nested_xml_tag(uom_block, "BaseUnit", "Name");
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            if !line.site_list_id.is_empty() {
-                let site_req = format!(
-                    "<?xml version=\"1.0\" encoding=\"utf-8\"?><?qbxml version=\"13.0\"?>\
-                     <QBXML><QBXMLMsgsRq onError=\"continueOnError\">\
-                     <InventorySiteQueryRq><ListID>{}</ListID></InventorySiteQueryRq>\
-                     </QBXMLMsgsRq></QBXML>",
-                    xml_escape(&line.site_list_id)
-                );
-                if let Ok(site_resp) = session.process_request(&site_req) {
-                    if let Some(site_block) =
-                        get_all_xml_blocks(&site_resp, "InventorySiteRet").first()
-                    {
-                        line.site_name = get_xml_tag(site_block, "Name");
-                        line.site_description = get_xml_tag(site_block, "SiteDesc");
-                        let addr_tag = if site_block.contains("<SiteAddressBlock>") {
-                            "SiteAddressBlock"
-                        } else {
-                            "SiteAddress"
-                        };
-                        line.site_addr1 = get_nested_xml_tag(site_block, addr_tag, "Addr1");
-                        line.site_addr2 = get_nested_xml_tag(site_block, addr_tag, "Addr2");
-                        line.site_addr3 = get_nested_xml_tag(site_block, addr_tag, "Addr3");
-                        line.site_addr4 = get_nested_xml_tag(site_block, addr_tag, "Addr4");
-                        line.site_addr5 = get_nested_xml_tag(site_block, addr_tag, "Addr5");
+                if !line.site_list_id.is_empty() {
+                    let site_req = format!(
+                        "<?xml version=\"1.0\" encoding=\"utf-8\"?><?qbxml version=\"13.0\"?>\
+                         <QBXML><QBXMLMsgsRq onError=\"continueOnError\">\
+                         <InventorySiteQueryRq><ListID>{}</ListID></InventorySiteQueryRq>\
+                         </QBXMLMsgsRq></QBXML>",
+                        xml_escape(&line.site_list_id)
+                    );
+                    if let Ok(site_resp) = session.process_request(&site_req) {
+                        if let Some(site_block) =
+                            get_all_xml_blocks(&site_resp, "InventorySiteRet").first()
+                        {
+                            line.site_name = get_xml_tag(site_block, "Name");
+                            line.site_description = get_xml_tag(site_block, "SiteDesc");
+                            let addr_tag = if site_block.contains("<SiteAddressBlock>") {
+                                "SiteAddressBlock"
+                            } else {
+                                "SiteAddress"
+                            };
+                            line.site_addr1 = get_nested_xml_tag(site_block, addr_tag, "Addr1");
+                            line.site_addr2 = get_nested_xml_tag(site_block, addr_tag, "Addr2");
+                            line.site_addr3 = get_nested_xml_tag(site_block, addr_tag, "Addr3");
+                            line.site_addr4 = get_nested_xml_tag(site_block, addr_tag, "Addr4");
+                            line.site_addr5 = get_nested_xml_tag(site_block, addr_tag, "Addr5");
+                        }
                     }
                 }
             }
         }
-    }
 
-    Ok(transfers)
+        Ok(transfers)
+    })
 }

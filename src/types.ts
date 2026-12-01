@@ -141,22 +141,9 @@ export interface EditableDRLine {
   isTotal?: boolean;
 }
 
-export type NetworkMode = "host" | "client" | "standalone";
-
 export interface AppDeploymentConfig {
   enabledClients: ClientId[];
   defaultClient: ClientId;
-  networkMode: NetworkMode;
-  serverHost: string;
-  serverPort: number;
-  localIp: string;
-}
-
-export interface DiscoveredHostInfo {
-  hostIp: string;
-  port: number;
-  defaultClient: ClientId;
-  enabledClients: ClientId[];
 }
 
 export interface FieldOffset {

@@ -11,6 +11,7 @@ import {
   FileText,
   KeyRound,
   Layers,
+  Loader2,
   Lock,
   Minus,
   Move,
@@ -31,12 +32,10 @@ import {
   FormType,
   InvoiceData,
   LayoutOffsetsMap,
-  NetworkMode,
   SignatoryData,
   TransferInventoryData,
 } from "./types";
 import {
-  autoFindLanHost,
   getAppDeploymentConfig,
   getClientConfig,
   getLayoutOffsets,
@@ -46,7 +45,6 @@ import {
   saveHistoryDr,
   saveLayoutOffsets,
   searchDocument,
-  testLanConnection,
   updateAcNoAndDate,
   updateSeriesNumber,
   updateSignatory,
@@ -129,27 +127,16 @@ export function App() {
   const [client, setClient] = useState<ClientId>("Enclosure");
   const [formType, setFormType] = useState<FormType>("Sales Invoice");
 
-  // Network / Multi-User LAN State
-  const [networkMode, setNetworkMode] = useState<NetworkMode>("host");
-  const [serverHost, setServerHost] = useState<string>("127.0.0.1");
-  const [serverPort, setServerPort] = useState<number>(8787);
-  const [localIp, setLocalIp] = useState<string>("127.0.0.1");
-
   // Programmer Mode State
   const [progUnlocked, setProgUnlocked] = useState<boolean>(false);
   const [progPasscode, setProgPasscode] = useState<string>("");
   const [progNewPasscode, setProgNewPasscode] = useState<string>("");
   const [progError, setProgError] = useState<string>("");
-  const [progPingStatus, setProgPingStatus] = useState<string>("");
   const [draftEnabledClients, setDraftEnabledClients] = useState<ClientId[]>([
     "Enclosure",
   ]);
   const [draftDefaultClient, setDraftDefaultClient] =
     useState<ClientId>("Enclosure");
-  const [draftNetworkMode, setDraftNetworkMode] =
-    useState<NetworkMode>("host");
-  const [draftServerHost, setDraftServerHost] = useState<string>("127.0.0.1");
-  const [draftServerPort, setDraftServerPort] = useState<string>("8787");
 
   // Series Number
   const [seriesNumber, setSeriesNumber] = useState<number>(1);
@@ -219,12 +206,14 @@ export function App() {
     qbfcAvailable: false,
   });
   const [isBusy, setIsBusy] = useState<boolean>(false);
+  const [searchingRef, setSearchingRef] = useState<string>("");
   const [statusBanner, setStatusBanner] = useState<{
     type: "info" | "success" | "error";
     text: string;
   } | null>(null);
 
   // Native <dialog> refs
+  const loadingDialogRef = useRef<HTMLDialogElement>(null);
   const drEditDialogRef = useRef<HTMLDialogElement>(null);
   const progDialogRef = useRef<HTMLDialogElement>(null);
   const refInputRef = useRef<HTMLInputElement>(null);
@@ -234,7 +223,7 @@ export function App() {
   const currentClientMeta =
     CLIENTS.find((c) => c.id === client) || visibleClients[0] || CLIENTS[0];
 
-  // Load initial deployment configuration (enabled clients, default client, & LAN mode)
+  // Load initial deployment configuration (enabled clients & default client)
   useEffect(() => {
     let mounted = true;
     async function initDeployment() {
@@ -244,18 +233,6 @@ export function App() {
         if (cfg.enabledClients && cfg.enabledClients.length > 0) {
           setEnabledClients(cfg.enabledClients);
           setClient(cfg.defaultClient || cfg.enabledClients[0]);
-        }
-        if (cfg.networkMode) {
-          setNetworkMode(cfg.networkMode);
-        }
-        if (cfg.serverHost) {
-          setServerHost(cfg.serverHost);
-        }
-        if (cfg.serverPort) {
-          setServerPort(cfg.serverPort);
-        }
-        if (cfg.localIp) {
-          setLocalIp(cfg.localIp);
         }
       } catch {
         // Keep default if running outside Tauri
@@ -281,19 +258,15 @@ export function App() {
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabledClients, client, networkMode, serverHost, serverPort]);
+  }, [enabledClients, client]);
 
   const openProgrammerModal = () => {
     setProgUnlocked(false);
     setProgPasscode("");
     setProgNewPasscode("");
     setProgError("");
-    setProgPingStatus("");
     setDraftEnabledClients([...enabledClients]);
     setDraftDefaultClient(client);
-    setDraftNetworkMode(networkMode);
-    setDraftServerHost(serverHost);
-    setDraftServerPort(String(serverPort || 8787));
     progDialogRef.current?.showModal();
   };
 
@@ -348,93 +321,22 @@ export function App() {
     setProgError("");
   };
 
-  const handleTestLanConnection = async () => {
-    setProgError("");
-    setProgPingStatus("Testing connection to Host Server...");
-    const parsedPort = parseInt(draftServerPort.replace(/\D/g, ""), 10) || 8787;
-    try {
-      const msg = await testLanConnection(draftServerHost.trim(), parsedPort);
-      setProgPingStatus(msg);
-    } catch (err) {
-      setProgPingStatus("");
-      setProgError(String(err));
-    }
-  };
-
-  const handleAutoFindHostInProgrammer = async () => {
-    setProgError("");
-    setProgPingStatus("Scanning local network for QBSI Host Server...");
-    const parsedPort = parseInt(draftServerPort.replace(/\D/g, ""), 10) || 8787;
-    try {
-      const found = await autoFindLanHost(parsedPort, false);
-      setDraftServerHost(found.hostIp);
-      setDraftServerPort(String(found.port));
-      if (found.enabledClients && found.enabledClients.length > 0) {
-        setDraftEnabledClients(found.enabledClients);
-        setDraftDefaultClient(found.defaultClient || found.enabledClients[0]);
-      }
-      setProgPingStatus(
-        `Found Host Server at ${found.hostIp}:${found.port} (Active Client: ${found.defaultClient})`
-      );
-    } catch (err) {
-      setProgPingStatus("");
-      setProgError(String(err));
-    }
-  };
-
-  // User-accessible Auto-Find Host button for Client Workstations (no passcode required)
-  const handleWorkstationAutoReconnect = async () => {
-    setIsBusy(true);
-    showToast("info", "Scanning local network to auto-find QBSI Host Server...");
-    try {
-      const found = await autoFindLanHost(serverPort || 8787, true);
-      setServerHost(found.hostIp);
-      setServerPort(found.port);
-      if (found.enabledClients && found.enabledClients.length > 0) {
-        setEnabledClients(found.enabledClients);
-        setClient(found.defaultClient || found.enabledClients[0]);
-      }
-      showToast(
-        "success",
-        `Reconnected to QBSI Host Server at ${found.hostIp}:${found.port} (Client: ${found.defaultClient}).`
-      );
-    } catch (err) {
-      showToast("error", String(err));
-    } finally {
-      setIsBusy(false);
-    }
-  };
-
   const handleSaveProgrammerConfig = async (e: React.FormEvent) => {
     e.preventDefault();
     setProgError("");
-    const parsedPort = parseInt(draftServerPort.replace(/\D/g, ""), 10) || 8787;
     try {
       const updated = await saveAppDeploymentConfig(
         progPasscode,
         draftEnabledClients,
         draftDefaultClient,
-        draftNetworkMode,
-        draftServerHost.trim() || "127.0.0.1",
-        parsedPort,
         progNewPasscode.trim() || undefined
       );
       setEnabledClients(updated.enabledClients);
       setClient(updated.defaultClient);
-      setNetworkMode(updated.networkMode);
-      setServerHost(updated.serverHost);
-      setServerPort(updated.serverPort);
-      if (updated.localIp) {
-        setLocalIp(updated.localIp);
-      }
       progDialogRef.current?.close();
       showToast(
         "success",
-        updated.networkMode === "client"
-          ? `Workstation connected to Host Server (${updated.serverHost}:${updated.serverPort}).`
-          : updated.networkMode === "host"
-          ? `Host Server active on ${updated.localIp}:${updated.serverPort} (${updated.enabledClients.length} client(s) enabled).`
-          : `Standalone deployment updated (${updated.enabledClients.length} client(s) enabled).`
+        `Deployment updated (${updated.enabledClients.length} client(s) enabled).`
       );
     } catch (err) {
       setProgError(String(err));
@@ -483,7 +385,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [client, networkMode, serverHost, serverPort]);
+  }, [client]);
 
   // Load saved layout offsets whenever client or formType changes
   useEffect(() => {
@@ -498,7 +400,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [client, formType, networkMode, serverHost, serverPort]);
+  }, [client, formType]);
 
   const handleUpdateOffset = (
     fieldKey: string,
@@ -675,10 +577,17 @@ export function App() {
       return;
     }
     setRefError("");
+    setSearchingRef(targetRef);
     setIsBusy(true);
+    if (loadingDialogRef.current && !loadingDialogRef.current.open) {
+      loadingDialogRef.current.showModal();
+    }
 
     try {
       const result = await searchDocument(client, formType, targetRef);
+      if (loadingDialogRef.current?.open) {
+        loadingDialogRef.current.close();
+      }
       if (!result.found) {
         setHasPreview(false);
         setInvoices([]);
@@ -720,7 +629,11 @@ export function App() {
       setTransfers([]);
       showToast("error", String(err));
     } finally {
+      if (loadingDialogRef.current?.open) {
+        loadingDialogRef.current.close();
+      }
       setIsBusy(false);
+      setSearchingRef("");
     }
   };
 
@@ -850,26 +763,10 @@ export function App() {
         </div>
 
         <div className="topbar-right">
-          {networkMode === "client" && (
-            <button
-              type="button"
-              className="btn-topbar"
-              onClick={handleWorkstationAutoReconnect}
-              disabled={isBusy}
-              title="Automatically scan the network and reconnect to the QBSI Host Server if its IP changed"
-            >
-              <Search size={14} />
-              Auto-Find Host
-            </button>
-          )}
           <div className="db-pill" title={dbStatus.accdbPath}>
             <Database size={14} />
             <span>
-              {networkMode === "client"
-                ? `LAN Client → Host (${serverHost}:${serverPort})`
-                : networkMode === "host"
-                ? `Host Server (${localIp}:${serverPort}) • QBSDK Live`
-                : dbStatus.qbfcAvailable
+              {dbStatus.qbfcAvailable
                 ? "QuickBooks Live (QBSDK)"
                 : "QBSDK Bridge Offline"}
             </span>
@@ -1807,6 +1704,33 @@ export function App() {
         </main>
       </div>
 
+      {/* NATIVE MODAL DIALOG 0: Searching QuickBooks Loading Prompt */}
+      <dialog
+        ref={loadingDialogRef}
+        aria-labelledby={`${baseId}-loading-dialog-title`}
+        aria-describedby={`${baseId}-loading-dialog-desc`}
+        className="loading-dialog no-print"
+        onCancel={(e) => e.preventDefault()}
+        {...({ closedby: "none" } as Record<string, string>)}
+      >
+        <div className="loading-dialog-body" role="status" aria-live="polite">
+          <Loader2 size={36} className="loading-spinner" aria-hidden="true" />
+          <h1 id={`${baseId}-loading-dialog-title`} className="dialog-title">
+            Searching QuickBooks...
+          </h1>
+          <p id={`${baseId}-loading-dialog-desc`} className="dialog-body">
+            Fetching <strong>{formType}</strong>
+            {searchingRef ? (
+              <>
+                {" "}
+                (Ref #<strong>{searchingRef}</strong>)
+              </>
+            ) : null}{" "}
+            from QuickBooks Desktop. Please wait...
+          </p>
+        </div>
+      </dialog>
+
       {/* NATIVE MODAL DIALOG 1: NHC Delivery Receipt Edit Options */}
       <dialog
         ref={drEditDialogRef}
@@ -1881,181 +1805,6 @@ export function App() {
           </form>
         ) : (
           <form onSubmit={handleSaveProgrammerConfig} className="prog-form">
-            {/* MULTI-USER LAN SERVER / CLIENT ROLE */}
-            <fieldset className="form-fieldset">
-              <legend className="fieldset-legend">
-                Multi-User LAN Mode (Host Server vs Workstation Client)
-              </legend>
-
-              <div className="radio-stack">
-                <div className="radio-item">
-                  <input
-                    id={`${baseId}-net-host`}
-                    type="radio"
-                    name="networkMode"
-                    value="host"
-                    checked={draftNetworkMode === "host"}
-                    onChange={() => {
-                      setDraftNetworkMode("host");
-                      setProgPingStatus("");
-                    }}
-                  />
-                  <label htmlFor={`${baseId}-net-host`}>
-                    <strong>Host / Server PC (QuickBooks Host)</strong> — This
-                    PC runs QuickBooks Desktop and hosts data for other PCs on
-                    LAN IP <code>{localIp}</code>
-                  </label>
-                </div>
-
-                <div className="radio-item">
-                  <input
-                    id={`${baseId}-net-client`}
-                    type="radio"
-                    name="networkMode"
-                    value="client"
-                    checked={draftNetworkMode === "client"}
-                    onChange={() => {
-                      setDraftNetworkMode("client");
-                      setProgPingStatus("");
-                    }}
-                  />
-                  <label htmlFor={`${baseId}-net-client`}>
-                    <strong>Client Workstation PC</strong> — Connects to the
-                    Host / Server PC over LAN (No local QuickBooks needed on
-                    this PC)
-                  </label>
-                </div>
-
-                <div className="radio-item">
-                  <input
-                    id={`${baseId}-net-standalone`}
-                    type="radio"
-                    name="networkMode"
-                    value="standalone"
-                    checked={draftNetworkMode === "standalone"}
-                    onChange={() => {
-                      setDraftNetworkMode("standalone");
-                      setProgPingStatus("");
-                    }}
-                  />
-                  <label htmlFor={`${baseId}-net-standalone`}>
-                    <strong>Standalone Single PC</strong> — Local QuickBooks
-                    only (LAN listener disabled)
-                  </label>
-                </div>
-              </div>
-
-              {draftNetworkMode === "host" && (
-                <div className="lan-config-box">
-                  <div className="lan-ip-banner">
-                    <span>
-                      <strong>This Host Server LAN IP:</strong>{" "}
-                      <code>{localIp}</code> (Enter this IP on Client
-                      Workstation PCs)
-                    </span>
-                  </div>
-                  <div className="field-group">
-                    <label
-                      htmlFor={`${baseId}-host-port`}
-                      className="field-label"
-                    >
-                      Host Listening TCP Port (Default 8787):
-                    </label>
-                    <input
-                      id={`${baseId}-host-port`}
-                      name="serverPort"
-                      type="text"
-                      inputMode="numeric"
-                      pattern="[0-9]*"
-                      autoCorrect="off"
-                      autoCapitalize="none"
-                      spellCheck={false}
-                      className="form-control"
-                      value={draftServerPort}
-                      onChange={(e) => setDraftServerPort(e.target.value)}
-                    />
-                  </div>
-                </div>
-              )}
-
-              {draftNetworkMode === "client" && (
-                <div className="lan-config-box">
-                  <div className="lan-client-grid">
-                    <div className="field-group">
-                      <label
-                        htmlFor={`${baseId}-client-host-ip`}
-                        className="field-label"
-                      >
-                        Host Server LAN IP Address:
-                      </label>
-                      <input
-                        id={`${baseId}-client-host-ip`}
-                        name="serverHost"
-                        type="text"
-                        autoCorrect="off"
-                        autoCapitalize="none"
-                        spellCheck={false}
-                        className="form-control"
-                        value={draftServerHost}
-                        onChange={(e) => {
-                          setDraftServerHost(e.target.value);
-                          setProgError("");
-                        }}
-                        required
-                      />
-                    </div>
-                    <div className="field-group">
-                      <label
-                        htmlFor={`${baseId}-client-host-port`}
-                        className="field-label"
-                      >
-                        Host Port:
-                      </label>
-                      <input
-                        id={`${baseId}-client-host-port`}
-                        name="serverPort"
-                        type="text"
-                        inputMode="numeric"
-                        pattern="[0-9]*"
-                        autoCorrect="off"
-                        autoCapitalize="none"
-                        spellCheck={false}
-                        className="form-control"
-                        value={draftServerPort}
-                        onChange={(e) => {
-                          setDraftServerPort(e.target.value);
-                          setProgError("");
-                        }}
-                        required
-                      />
-                    </div>
-                  </div>
-                  <div className="lan-test-row">
-                    <button
-                      type="button"
-                      className="btn-primary btn-sm"
-                      onClick={handleAutoFindHostInProgrammer}
-                    >
-                      <Search size={13} />
-                      Auto-Find Host on LAN
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-secondary btn-sm"
-                      onClick={handleTestLanConnection}
-                    >
-                      Test Connection
-                    </button>
-                    {progPingStatus && (
-                      <span className="lan-ping-ok" role="status">
-                        {progPingStatus}
-                      </span>
-                    )}
-                  </div>
-                </div>
-              )}
-            </fieldset>
-
             <p className="dialog-body">
               Uncheck clients to hide them, or click{" "}
               <strong>Lock Only This Client</strong> to hide the client dropdown
