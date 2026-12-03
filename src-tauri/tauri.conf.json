@@ -31,6 +31,9 @@
     "shortDescription": "QuickBooks Desktop Sales Invoice and Receipt Printing Utility",
     "longDescription": "Desktop printing and layout utility for QuickBooks Desktop Sales Invoices, Collection Receipts, and Delivery Receipts.",
     "category": "Business",
+    "resources": [
+      "bin/QBBridge.exe"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
