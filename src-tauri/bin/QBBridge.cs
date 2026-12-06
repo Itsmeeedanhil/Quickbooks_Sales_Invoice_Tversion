@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Xml;
 
 [assembly: AssemblyTitle("QBSI QuickBooks Bridge")]
@@ -114,13 +115,53 @@ namespace QBBridge
     /// </summary>
     public class QbXmlSession : IDisposable
     {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeMsg
+        {
+            public IntPtr hwnd;
+            public uint message;
+            public IntPtr wParam;
+            public IntPtr lParam;
+            public uint time;
+            public int ptX;
+            public int ptY;
+        }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool PeekMessageW(out NativeMsg lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
+
+        [DllImport("user32.dll")]
+        private static extern bool TranslateMessage(ref NativeMsg lpMsg);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr DispatchMessageW(ref NativeMsg lpMsg);
+
+        private const uint PM_REMOVE = 0x0001;
+
         private object _rp = null;
         private Type _rpType = null;
         private string _ticket = null;
         private bool _connOpen = false;
+        private bool _disposed = false;
+
+        private static void PumpStaMessages()
+        {
+            try
+            {
+                NativeMsg msg;
+                while (PeekMessageW(out msg, IntPtr.Zero, 0, 0, PM_REMOVE))
+                {
+                    TranslateMessage(ref msg);
+                    DispatchMessageW(ref msg);
+                }
+            }
+            catch { }
+        }
 
         public void Open(string appName, bool singleUser)
         {
+            PumpStaMessages();
+
             string[] progIds = new string[]
             {
                 "QBXMLRP2.RequestProcessor.2",
@@ -169,6 +210,7 @@ namespace QBBridge
                 );
             }
             _connOpen = true;
+            PumpStaMessages();
 
             // 0 = qbFileOpenSingleUser, 2 = qbFileOpenDoNotCare
             int fileMode = singleUser ? 0 : 2;
@@ -180,10 +222,12 @@ namespace QBBridge
                 new object[] { "", fileMode }
             );
             _ticket = ticketObj != null ? ticketObj.ToString() : "";
+            PumpStaMessages();
         }
 
         public XmlDocument ProcessRequest(string innerRequestsXml)
         {
+            PumpStaMessages();
             string fullXml =
                 "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
                 "<?qbxml version=\"13.0\"?>" +
@@ -199,6 +243,8 @@ namespace QBBridge
                 new object[] { _ticket, fullXml }
             );
 
+            PumpStaMessages();
+
             string respXml = respObj != null ? respObj.ToString() : "";
             XmlDocument doc = new XmlDocument();
             if (!string.IsNullOrEmpty(respXml))
@@ -208,39 +254,83 @@ namespace QBBridge
             return doc;
         }
 
-        public void Dispose()
+        public void Close()
         {
+            if (_disposed) return;
+            _disposed = true;
+
             try
             {
+                PumpStaMessages();
+
                 if (_rp != null && _rpType != null)
                 {
                     if (!string.IsNullOrEmpty(_ticket))
                     {
+                        string ticketToEnd = _ticket;
+                        _ticket = null;
                         try
                         {
-                            _rpType.InvokeMember("EndSession", BindingFlags.InvokeMethod, null, _rp, new object[] { _ticket });
+                            _rpType.InvokeMember("EndSession", BindingFlags.InvokeMethod, null, _rp, new object[] { ticketToEnd });
                         }
-                        catch { }
-                        _ticket = null;
+                        catch (Exception ex)
+                        {
+                            try { Console.Error.WriteLine("EndSession warning: " + ex.Message); } catch { }
+                        }
+                        PumpStaMessages();
                     }
+
                     if (_connOpen)
                     {
+                        _connOpen = false;
                         try
                         {
-                            _rpType.InvokeMember("CloseConnection", BindingFlags.InvokeMethod, null, _rp, new object[] { });
+                            _rpType.InvokeMember("CloseConnection", BindingFlags.InvokeMethod, null, _rp, null);
                         }
-                        catch { }
-                        _connOpen = false;
+                        catch
+                        {
+                            try
+                            {
+                                _rpType.InvokeMember("CloseConnection", BindingFlags.InvokeMethod, null, _rp, new object[0]);
+                            }
+                            catch (Exception ex)
+                            {
+                                try { Console.Error.WriteLine("CloseConnection warning: " + ex.Message); } catch { }
+                            }
+                        }
+                        PumpStaMessages();
                     }
+
                     try
                     {
-                        Marshal.ReleaseComObject(_rp);
+                        if (Marshal.IsComObject(_rp))
+                        {
+                            Marshal.FinalReleaseComObject(_rp);
+                        }
                     }
                     catch { }
                     _rp = null;
                 }
             }
             catch { }
+
+            try
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                for (int i = 0; i < 6; i++)
+                {
+                    PumpStaMessages();
+                    Thread.Sleep(25);
+                }
+            }
+            catch { }
+        }
+
+        public void Dispose()
+        {
+            Close();
         }
     }
 
@@ -286,17 +376,19 @@ namespace QBBridge
 
                 if (action == "query_transfer")
                 {
+                    List<TransferInventoryDto> transfers;
                     using (QbXmlSession session = new QbXmlSession())
                     {
                         session.Open("QBSI", false);
-                        List<TransferInventoryDto> transfers = QueryTransfers(session, refNumber);
-                        PrintJson(new BridgeResponse
-                        {
-                            success = true,
-                            transfers = transfers
-                        });
-                        return 0;
+                        transfers = QueryTransfers(session, refNumber);
+                        session.Close();
                     }
+                    PrintJson(new BridgeResponse
+                    {
+                        success = true,
+                        transfers = transfers
+                    });
+                    return 0;
                 }
 
                 if (action == "query_invoice")
@@ -305,21 +397,23 @@ namespace QBBridge
                         ? "Quickbooks Collection Receipt v3"
                         : "QBSI";
 
+                    List<InvoiceDataDto> invoices;
                     using (QbXmlSession session = new QbXmlSession())
                     {
                         session.Open(appName, false);
-                        List<InvoiceDataDto> invoices = QueryInvoices(session, refNumber);
+                        invoices = QueryInvoices(session, refNumber);
                         if (invoices.Count == 0 && fallbackSo)
                         {
                             invoices = QuerySalesOrders(session, refNumber);
                         }
-                        PrintJson(new BridgeResponse
-                        {
-                            success = true,
-                            invoices = invoices
-                        });
-                        return 0;
+                        session.Close();
                     }
+                    PrintJson(new BridgeResponse
+                    {
+                        success = true,
+                        invoices = invoices
+                    });
+                    return 0;
                 }
 
                 PrintJson(new BridgeResponse { success = false, error = "Unsupported action: " + action });
