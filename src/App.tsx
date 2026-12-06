@@ -158,6 +158,7 @@ export function App() {
   const [enableExpDate, setEnableExpDate] = useState<boolean>(true);
   const [lessEwt1, setLessEwt1] = useState<boolean>(false);
   const [lessEwt2, setLessEwt2] = useState<boolean>(false);
+  const [lessEvat5, setLessEvat5] = useState<boolean>(false);
   const [manualEwtAmount, setManualEwtAmount] = useState<string>("");
   const [isReprint, setIsReprint] = useState<boolean>(false);
   const [vatType, setVatType] = useState<"Inclusive" | "Exclusive">("Inclusive");
@@ -1094,10 +1095,12 @@ export function App() {
               />
             </div>
 
-            {/* Business Style/Name */}
+            {/* Business Style/Name (or Buyer/Sold To override for Medilight) */}
             <div className="field-group">
               <label htmlFor={`${baseId}-bstyle`} className="field-label">
-                Business Style/Name:
+                {client === "MEDILIGHT"
+                  ? "Buyer / Sold To (Override):"
+                  : "Business Style/Name:"}
               </label>
               <input
                 id={`${baseId}-bstyle`}
@@ -1425,6 +1428,19 @@ export function App() {
                         <label htmlFor={`${baseId}-ewt2`}>Less EWT (2%) ?</label>
                       </div>
 
+                      {client === "MEDILIGHT" && (
+                        <div className="checkbox-row">
+                          <input
+                            id={`${baseId}-evat5`}
+                            name="lessEvat5"
+                            type="checkbox"
+                            checked={lessEvat5}
+                            onChange={(e) => setLessEvat5(e.target.checked)}
+                          />
+                          <label htmlFor={`${baseId}-evat5`}>Less E-VAT (5%) ?</label>
+                        </div>
+                      )}
+
                       <div className="field-group" style={{ marginTop: 6 }}>
                         <label
                           htmlFor={`${baseId}-manual-ewt`}
@@ -1668,6 +1684,7 @@ export function App() {
                 enableExpDate={enableExpDate}
                 lessEwt1={lessEwt1}
                 lessEwt2={lessEwt2}
+                lessEvat5={client === "MEDILIGHT" ? lessEvat5 : false}
                 manualEwtAmount={manualEwtAmount}
                 isReprint={isReprint}
                 seriesNumberText={seriesInputText}

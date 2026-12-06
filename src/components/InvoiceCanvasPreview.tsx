@@ -31,6 +31,7 @@ export interface PreviewProps {
   enableExpDate: boolean;
   lessEwt1: boolean;
   lessEwt2: boolean;
+  lessEvat5: boolean;
   manualEwtAmount: string;
   isReprint: boolean;
   seriesNumberText: string;
@@ -290,6 +291,7 @@ export const InvoiceCanvasPreview: React.FC<PreviewProps> = (props) => {
     enableExpDate,
     lessEwt1,
     lessEwt2,
+    lessEvat5,
     manualEwtAmount,
     isReprint,
     seriesNumberText,
@@ -2094,12 +2096,12 @@ export const InvoiceCanvasPreview: React.FC<PreviewProps> = (props) => {
   if (client === "MEDILIGHT") {
     if (!inv) return null;
 
-    const soldTo = (inv.customerName || "").split(":")[0].trim();
-    const tin = inv.tinNo || inv.customFields?.["TIN"] || "";
-    const bName =
+    const rawCustomerName = (inv.customerName || "").split(":")[0].trim();
+    const soldTo =
       businessStyle.trim() !== ""
-        ? businessStyle
-        : inv.businessStyle || inv.customFields?.["BUSINESS STYLE"] || soldTo;
+        ? businessStyle.trim()
+        : rawCustomerName;
+    const tin = inv.tinNo || inv.customFields?.["TIN"] || "";
 
     const rawAddrParts = [
       inv.billAddress1,
@@ -2112,7 +2114,7 @@ export const InvoiceCanvasPreview: React.FC<PreviewProps> = (props) => {
       inv.shipAddress3,
     ]
       .map((p) => (p || "").trim())
-      .filter((p) => p !== "" && p.toLowerCase() !== soldTo.toLowerCase());
+      .filter((p) => p !== "" && p.toLowerCase() !== rawCustomerName.toLowerCase());
 
     const uniqueAddrParts = Array.from(new Set(rawAddrParts));
     const addrLine1 = uniqueAddrParts[0] || "";
@@ -2198,13 +2200,8 @@ export const InvoiceCanvasPreview: React.FC<PreviewProps> = (props) => {
       ewtAmount = amountNetVat * 0.02;
     }
 
-    const totalAmountDue = totalSalesInclusive - ewtAmount;
-
-    // Convert "Fourteen Thousand Six Hundred Pesos Only" -> "PESOS: FOURTEEN THOUSAND SIX HUNDRED ONLY"
-    const rawWords = amountToWords(totalAmountDue).toUpperCase();
-    const formattedPesosWords = `PESOS: ${rawWords
-      .replace(/\s+PESOS\s+AND\s+/g, " AND ")
-      .replace(/\s+PESOS\s+ONLY$/g, " ONLY")}`;
+    const evatAmount = lessEvat5 ? amountNetVat * 0.05 : 0;
+    const totalAmountDue = totalSalesInclusive - ewtAmount - evatAmount;
 
     return (
       <div
@@ -2240,12 +2237,9 @@ export const InvoiceCanvasPreview: React.FC<PreviewProps> = (props) => {
             />
           )}
 
-          {/* TOP LEFT HEADER: Sold to, Business Name, Business Address */}
+          {/* TOP LEFT HEADER: Sold to, Business Address */}
           <DraggableField fieldKey="soldTo" label="Sold To" baseLeft={138} baseTop={155} width={410} {...dragCommon}>
             {soldTo}
-          </DraggableField>
-          <DraggableField fieldKey="businessName" label="Business Name" baseLeft={155} baseTop={196} width={395} {...dragCommon}>
-            {bName}
           </DraggableField>
           <DraggableField fieldKey="addrLine1" label="Address Line 1" baseLeft={168} baseTop={223} width={390} {...dragCommon}>
             {addrLine1}
@@ -2330,19 +2324,6 @@ export const InvoiceCanvasPreview: React.FC<PreviewProps> = (props) => {
                 <div style={{ width: 420, paddingLeft: 28 }}>Note: {note}</div>
               </div>
             )}
-
-            {/* PESOS: <AMOUNT IN WORDS> inside Description column */}
-            <div
-              style={{
-                display: "flex",
-                minHeight: 23.5,
-                alignItems: "center",
-                marginTop: 23.5,
-              }}
-            >
-              <div style={{ width: 100 }} />
-              <div style={{ width: 435, paddingLeft: 28 }}>{formattedPesosWords}</div>
-            </div>
           </DraggableField>
 
           {/* BOTTOM LEFT VAT BREAKDOWN (X=273..418) */}
@@ -2407,18 +2388,49 @@ export const InvoiceCanvasPreview: React.FC<PreviewProps> = (props) => {
             <div style={{ height: 23.6, display: "flex", alignItems: "center", justifyContent: "flex-end" }}>
               {ewtAmount > 0 ? `PHP ${formatCurrency(ewtAmount)}` : ""}
             </div>
-            {/* Row 7: TOTAL AMOUNT DUE */}
-            <div
+          </DraggableField>
+
+          {/* Row 7: Less: E-VAT (5%) — amount only, separate draggable field below Less: Withholding Tax */}
+          {(evatAmount > 0 || adjustMode) && (
+            <DraggableField
+              fieldKey="evat5"
+              label="Less: E-VAT (5%)"
+              baseLeft={676}
+              baseTop={793.6}
+              width={144}
+              height={23.6}
               style={{
-                height: 23.6,
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "flex-end",
-                fontWeight: 700,
+                paddingRight: 18,
+                boxSizing: "border-box",
               }}
+              {...dragCommon}
             >
-              {totalAmountDue > 0 ? `PHP ${formatCurrency(totalAmountDue)}` : ""}
-            </div>
+              {evatAmount > 0 ? `PHP ${formatCurrency(evatAmount)}` : ""}
+            </DraggableField>
+          )}
+
+          {/* Row 8: TOTAL AMOUNT DUE — pushed down one row as a separate draggable field */}
+          <DraggableField
+            fieldKey="totalAmountDue"
+            label="Total Amount Due"
+            baseLeft={676}
+            baseTop={817.2}
+            width={144}
+            height={23.6}
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "flex-end",
+              paddingRight: 18,
+              fontWeight: 700,
+              boxSizing: "border-box",
+            }}
+            {...dragCommon}
+          >
+            {totalAmountDue > 0 ? `PHP ${formatCurrency(totalAmountDue)}` : ""}
           </DraggableField>
 
           {/* BOTTOM RIGHT SIGNATORY (Cashier / Authorized Representative) */}
