@@ -2450,5 +2450,365 @@ export const InvoiceCanvasPreview: React.FC<PreviewProps> = (props) => {
     );
   }
 
+  // =========================================================================
+  // 6. EXPONENT CONTROLS AND ELECTRICAL CORP. — PRE-PRINTED SALES INVOICE
+  //    Standard BIR Letter Size (8.5in x 11in = 850 x 1100)
+  // =========================================================================
+  if (client === "EXPONENT") {
+    if (!inv) return null;
+
+    const { rows, zeroRatedSalesTotal, vatExemptSalesTotal } = processStandardLineItems(
+      invoices,
+      vatType,
+      false
+    );
+
+    const registeredName = (inv.customerName || "").split(":")[0].trim();
+    const tin = inv.tinNo || inv.customFields?.["TIN"] || "";
+    const bStyle =
+      businessStyle.trim() !== ""
+        ? businessStyle.trim()
+        : inv.businessStyle || inv.customFields?.["BUSINESS STYLE"] || "";
+
+    const billAddress = [
+      inv.billAddress1,
+      inv.billAddress2,
+      inv.billAddress3,
+      inv.billAddress4,
+      inv.billAddress5,
+    ]
+      .map((p) => (p || "").trim())
+      .filter((p) => p !== "" && p.toLowerCase() !== registeredName.toLowerCase())
+      .join(", ");
+
+    const deliverAddress = [
+      inv.shipAddress1,
+      inv.shipAddress2,
+      inv.shipAddress3,
+      inv.shipAddress4,
+      inv.shipAddress5,
+    ]
+      .map((p) => (p || "").trim())
+      .filter((p) => p !== "" && p.toLowerCase() !== registeredName.toLowerCase())
+      .join("\n");
+
+    // Build line rows preserving Product Code (Item Name / SKU) + Description
+    const rawItems = (inv.lineItems || []).filter((li) => li.description !== "Subtotal");
+    const exponentLines = rows.map((r, idx) => {
+      const src = rawItems[idx];
+      const productCode = src?.skuCode || src?.itemName || "";
+      const qtyNum = src?.quantity ?? 0;
+      const qtyDisplay =
+        qtyNum > 0
+          ? Number.isInteger(qtyNum)
+            ? String(qtyNum)
+            : formatCurrency(qtyNum)
+          : r.quantityText;
+
+      return {
+        itemNo: src ? String(idx + 1) : "",
+        productCode,
+        description: r.description,
+        qtyDisplay,
+        uom: r.uomText,
+        unitPrice: r.unitPriceText,
+        totalPrice: r.amountText,
+      };
+    });
+
+    const amountNetVat =
+      inv.subtotal > 0
+        ? inv.subtotal
+        : rows.reduce((sum, r) => sum + r.rawAmount, 0) / (vatType === "Inclusive" ? 1.12 : 1);
+    const totalVat =
+      inv.salesTaxTotal > 0
+        ? inv.salesTaxTotal
+        : amountNetVat > 0 && zeroRatedSalesTotal === 0 && vatExemptSalesTotal === 0
+        ? +(amountNetVat * 0.12).toFixed(2)
+        : 0;
+    const totalSalesInclusive = amountNetVat + totalVat;
+
+    let ewtAmount = 0;
+    const parsedManual = parseFloat(manualEwtAmount);
+    if (!isNaN(parsedManual) && parsedManual > 0) {
+      ewtAmount = parsedManual;
+    } else if (lessEwt1) {
+      ewtAmount = +(amountNetVat * 0.01).toFixed(2);
+    } else if (lessEwt2) {
+      ewtAmount = +(amountNetVat * 0.02).toFixed(2);
+    }
+
+    const totalAmountDue = totalSalesInclusive - ewtAmount;
+
+    return (
+      <div
+        className="print-sheet-wrapper"
+        style={{ transform: `scale(${zoom})`, transformOrigin: "top center" }}
+      >
+        <div
+          className="print-sheet"
+          style={{
+            width: 850,
+            height: 1100,
+            position: "relative",
+            backgroundColor: "#ffffff",
+            color: "#000000",
+            fontFamily: "'Microsoft Sans Serif', Arial, sans-serif",
+            fontSize: "8.5pt",
+          }}
+        >
+          {showPreprintedGuide && (
+            <img
+              src="/resources/EXPONENT SI.jpg"
+              alt="Exponent Sales Invoice Guide"
+              className="preprinted-guide-img"
+              style={{
+                position: "absolute",
+                inset: 0,
+                width: "100%",
+                height: "100%",
+                objectFit: "fill",
+                opacity: 0.4,
+                pointerEvents: "none",
+              }}
+            />
+          )}
+
+          {/* TOP LEFT BOX: SOLD TO */}
+          <DraggableField fieldKey="registeredName" label="Registered Name" baseLeft={115} baseTop={124} width={290} {...dragCommon}>
+            {registeredName}
+          </DraggableField>
+          <DraggableField
+            fieldKey="businessAddress"
+            label="Business Address"
+            baseLeft={115}
+            baseTop={155}
+            width={290}
+            style={{ lineHeight: 1.25 }}
+            {...dragCommon}
+          >
+            {billAddress}
+          </DraggableField>
+          <DraggableField fieldKey="tin" label="TIN" baseLeft={115} baseTop={188} width={290} {...dragCommon}>
+            {tin}
+          </DraggableField>
+          <DraggableField fieldKey="businessStyle" label="Business Style" baseLeft={115} baseTop={212} width={290} {...dragCommon}>
+            {bStyle}
+          </DraggableField>
+
+          {/* TOP RIGHT BOX: DELIVER TO */}
+          <DraggableField
+            fieldKey="deliverTo"
+            label="Deliver To Address"
+            baseLeft={510}
+            baseTop={142}
+            width={288}
+            style={{ whiteSpace: "pre-line", lineHeight: 1.3 }}
+            {...dragCommon}
+          >
+            {deliverAddress || billAddress}
+          </DraggableField>
+
+          {/* METADATA ROW: DATE, P.O. REFERENCE, TERMS OF PAYMENT, ACCOUNT EXECUTIVE */}
+          <DraggableField fieldKey="date" label="Date" baseLeft={40} baseTop={254} width={175} style={{ textAlign: "center" }} {...dragCommon}>
+            {formatDateMMDDYYYY(inv.txnDate)}
+          </DraggableField>
+          <DraggableField fieldKey="poReference" label="P.O. Reference" baseLeft={240} baseTop={254} width={180} style={{ textAlign: "center" }} {...dragCommon}>
+            {inv.poNumber}
+          </DraggableField>
+          <DraggableField fieldKey="terms" label="Terms of Payment" baseLeft={445} baseTop={254} width={165} style={{ textAlign: "center" }} {...dragCommon}>
+            {inv.terms}
+          </DraggableField>
+          <DraggableField fieldKey="salesRep" label="Account Executive" baseLeft={635} baseTop={254} width={165} style={{ textAlign: "center" }} {...dragCommon}>
+            {inv.salesrep}
+          </DraggableField>
+
+          {/* ITEMS TABLE (Starts at Y=301, Exact Row Height 23.55px) */}
+          <DraggableField fieldKey="itemsTable" label="Items Table" baseLeft={32} baseTop={301} width={775} {...dragCommon}>
+            {exponentLines.map((item, idx) => (
+              <div
+                key={idx}
+                style={{
+                  display: "flex",
+                  minHeight: 23.55,
+                  alignItems: "center",
+                }}
+              >
+                <div style={{ width: 53, textAlign: "center", paddingRight: 2 }}>
+                  {item.itemNo}
+                </div>
+                <div
+                  style={{
+                    width: 134,
+                    paddingLeft: 4,
+                    paddingRight: 4,
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {item.productCode}
+                </div>
+                <div
+                  style={{
+                    width: 304,
+                    paddingLeft: 6,
+                    paddingRight: 4,
+                    whiteSpace: "pre-line",
+                  }}
+                >
+                  {item.description}
+                </div>
+                <div style={{ width: 51, textAlign: "center" }}>{item.qtyDisplay}</div>
+                <div style={{ width: 52, textAlign: "center" }}>{item.uom}</div>
+                <div style={{ width: 77, textAlign: "right", paddingRight: 4 }}>
+                  {item.unitPrice}
+                </div>
+                <div style={{ width: 104, textAlign: "right", paddingRight: 6 }}>
+                  {item.totalPrice}
+                </div>
+              </div>
+            ))}
+          </DraggableField>
+
+          {/* BOTTOM TABLE FOOTER: Note / DR No / Ref No */}
+          {(note.trim() !== "" || inv.drNo.trim() !== "" || adjustMode) && (
+            <DraggableField
+              fieldKey="tableFooter"
+              label="Note / DR Footer"
+              baseLeft={36}
+              baseTop={631}
+              width={480}
+              style={{ display: "flex", gap: 28, alignItems: "center" }}
+              {...dragCommon}
+            >
+              {note.trim() !== "" && <span>{note}</span>}
+              {inv.drNo.trim() !== "" && <span>DR {inv.drNo}</span>}
+              {inv.refNumber.trim() !== "" && inv.drNo.trim() !== "" && (
+                <span>{inv.refNumber}</span>
+              )}
+            </DraggableField>
+          )}
+
+          {/* MIDDLE VAT BREAKDOWN (VATable Sales, VAT, Zero-Rated, VAT-Exempt) */}
+          <DraggableField
+            fieldKey="vatMiddle"
+            label="Middle VAT Breakdown"
+            baseLeft={442}
+            baseTop={660}
+            width={125}
+            style={{ textAlign: "right" }}
+            {...dragCommon}
+          >
+            <div style={{ height: 21, display: "flex", alignItems: "center", justifyContent: "flex-end" }}>
+              {amountNetVat > 0 ? formatCurrency(amountNetVat) : ""}
+            </div>
+            <div style={{ height: 21, display: "flex", alignItems: "center", justifyContent: "flex-end" }}>
+              {totalVat > 0 ? formatCurrency(totalVat) : ""}
+            </div>
+            <div style={{ height: 21, display: "flex", alignItems: "center", justifyContent: "flex-end" }}>
+              {zeroRatedSalesTotal > 0 ? formatCurrency(zeroRatedSalesTotal) : ""}
+            </div>
+            <div style={{ height: 21, display: "flex", alignItems: "center", justifyContent: "flex-end" }}>
+              {vatExemptSalesTotal > 0 ? formatCurrency(vatExemptSalesTotal) : ""}
+            </div>
+          </DraggableField>
+
+          {/* RIGHT TOTALS SUMMARY (7 Rows: Y=655..800, 20.7px per row) */}
+          <DraggableField
+            fieldKey="vatRight"
+            label="Right Totals Summary"
+            baseLeft={703}
+            baseTop={655}
+            width={104}
+            style={{ textAlign: "right", paddingRight: 6, boxSizing: "border-box" }}
+            {...dragCommon}
+          >
+            {/* Row 1: Total Sales (VAT Inclusive) */}
+            <div style={{ height: 20.7, display: "flex", alignItems: "center", justifyContent: "flex-end" }}>
+              {totalSalesInclusive > 0 ? formatCurrency(totalSalesInclusive) : ""}
+            </div>
+            {/* Row 2: Less: VAT */}
+            <div style={{ height: 20.7, display: "flex", alignItems: "center", justifyContent: "flex-end" }}>
+              {totalVat > 0 ? formatCurrency(totalVat) : ""}
+            </div>
+            {/* Row 3: Amount: Net of VAT */}
+            <div style={{ height: 20.7, display: "flex", alignItems: "center", justifyContent: "flex-end" }}>
+              {amountNetVat > 0 ? formatCurrency(amountNetVat) : ""}
+            </div>
+            {/* Row 4: Less: Discount */}
+            <div style={{ height: 20.7, display: "flex", alignItems: "center", justifyContent: "flex-end" }} />
+            {/* Row 5: Add: VAT */}
+            <div style={{ height: 20.7, display: "flex", alignItems: "center", justifyContent: "flex-end" }}>
+              {totalVat > 0 ? formatCurrency(totalVat) : ""}
+            </div>
+            {/* Row 6: Less: Withholding Tax */}
+            <div style={{ height: 20.7, display: "flex", alignItems: "center", justifyContent: "flex-end" }}>
+              {ewtAmount > 0 ? formatCurrency(ewtAmount) : ""}
+            </div>
+            {/* Row 7: TOTAL AMOUNT DUE */}
+            <div
+              style={{
+                height: 20.7,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "flex-end",
+                fontWeight: 700,
+              }}
+            >
+              {totalAmountDue > 0 ? formatCurrency(totalAmountDue) : ""}
+            </div>
+          </DraggableField>
+
+          {/* BOTTOM SIGNATORIES */}
+          <DraggableField
+            fieldKey="preparedBy"
+            label="Prepared By"
+            baseLeft={40}
+            baseTop={826}
+            width={210}
+            style={{ textAlign: "center" }}
+            {...dragCommon}
+          >
+            {signatory.preparedBy}
+          </DraggableField>
+          <DraggableField
+            fieldKey="checkedBy"
+            label="Checked By"
+            baseLeft={265}
+            baseTop={826}
+            width={215}
+            style={{ textAlign: "center" }}
+            {...dragCommon}
+          >
+            {signatory.checkedBy}
+          </DraggableField>
+          <DraggableField
+            fieldKey="accountExecutiveSig"
+            label="Account Executive Signatory"
+            baseLeft={40}
+            baseTop={865}
+            width={210}
+            style={{ textAlign: "center" }}
+            {...dragCommon}
+          >
+            {inv.salesrep}
+          </DraggableField>
+          <DraggableField
+            fieldKey="approvedBy"
+            label="Approved By"
+            baseLeft={265}
+            baseTop={865}
+            width={215}
+            style={{ textAlign: "center" }}
+            {...dragCommon}
+          >
+            {signatory.approvedBy}
+          </DraggableField>
+        </div>
+      </div>
+    );
+  }
+
   return null;
 };

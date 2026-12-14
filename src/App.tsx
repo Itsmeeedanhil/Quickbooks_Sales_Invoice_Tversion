@@ -106,6 +106,12 @@ const CLIENTS: { id: ClientId; label: string; subtitle: string; forms: FormType[
     subtitle: "RAC Experts Information Technology Inc.",
     forms: ["Sales Invoice", "Delivery Receipt", "Collection Receipt"],
   },
+  {
+    id: "EXPONENT",
+    label: "EXPONENT",
+    subtitle: "Exponent Controls and Electrical Corp. (Sales Invoice)",
+    forms: ["Sales Invoice"],
+  },
 ];
 
 export function App() {
@@ -121,6 +127,7 @@ export function App() {
     "IVP",
     "MEDILIGHT",
     "RAC",
+    "EXPONENT",
   ]);
 
   // Active Client & Form
@@ -708,6 +715,7 @@ export function App() {
     client === "MET" ||
     client === "IVP" ||
     client === "MEDILIGHT" ||
+    client === "EXPONENT" ||
     (client === "RAC" && formType === "Collection Receipt");
 
   return (
@@ -985,7 +993,7 @@ export function App() {
                   </div>
                   <div className="field-group">
                     <label htmlFor={`${baseId}-sig-chk`} className="field-label">
-                      Approved By:
+                      {client === "EXPONENT" ? "Checked By:" : "Approved By:"}
                     </label>
                     <input
                       id={`${baseId}-sig-chk`}
@@ -1000,7 +1008,7 @@ export function App() {
                   </div>
                   <div className="field-group">
                     <label htmlFor={`${baseId}-sig-app`} className="field-label">
-                      Received By:
+                      {client === "EXPONENT" ? "Approved By:" : "Received By:"}
                     </label>
                     <input
                       id={`${baseId}-sig-app`}
@@ -1412,7 +1420,10 @@ export function App() {
                     <label htmlFor={`${baseId}-ewt1`}>Less EWT (1%) ?</label>
                   </div>
 
-                  {(client === "Enclosure" || client === "MEDILIGHT" || client === "RAC") && (
+                  {(client === "Enclosure" ||
+                    client === "MEDILIGHT" ||
+                    client === "RAC" ||
+                    client === "EXPONENT") && (
                     <>
                       <div className="checkbox-row">
                         <input

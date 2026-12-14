@@ -252,11 +252,11 @@ fn init_sqlite_schema(conn: &Connection) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
 
     let _ = conn.execute(
-        "INSERT OR IGNORE INTO ProgrammerConfig (Key, Value) VALUES ('enabled_clients', '[\"Enclosure\",\"FP\",\"PBS\",\"NHC\",\"MET\",\"IVP\",\"MEDILIGHT\",\"RAC\"]')",
+        "INSERT OR IGNORE INTO ProgrammerConfig (Key, Value) VALUES ('enabled_clients', '[\"Enclosure\",\"FP\",\"PBS\",\"NHC\",\"MET\",\"IVP\",\"MEDILIGHT\",\"RAC\",\"EXPONENT\"]')",
         [],
     );
     let _ = conn.execute(
-        "UPDATE ProgrammerConfig SET Value = '[\"Enclosure\",\"FP\",\"PBS\",\"NHC\",\"MET\",\"IVP\",\"MEDILIGHT\",\"RAC\"]' WHERE Key = 'enabled_clients' AND Value IN ('[\"Enclosure\",\"FP\",\"PBS\",\"NHC\",\"MET\",\"IVP\"]', '[\"Enclosure\",\"FP\",\"PBS\",\"NHC\",\"MET\",\"IVP\",\"MEDILIGHT\"]')",
+        "UPDATE ProgrammerConfig SET Value = '[\"Enclosure\",\"FP\",\"PBS\",\"NHC\",\"MET\",\"IVP\",\"MEDILIGHT\",\"RAC\",\"EXPONENT\"]' WHERE Key = 'enabled_clients' AND Value IN ('[\"Enclosure\",\"FP\",\"PBS\",\"NHC\",\"MET\",\"IVP\"]', '[\"Enclosure\",\"FP\",\"PBS\",\"NHC\",\"MET\",\"IVP\",\"MEDILIGHT\"]', '[\"Enclosure\",\"FP\",\"PBS\",\"NHC\",\"MET\",\"IVP\",\"MEDILIGHT\",\"RAC\"]')",
         [],
     );
     let _ = conn.execute(
@@ -268,7 +268,17 @@ fn init_sqlite_schema(conn: &Connection) -> Result<(), String> {
         [],
     );
 
-    for client in ["Enclosure", "FP", "PBS", "IVP", "MET", "NHC", "MEDILIGHT", "RAC"] {
+    for client in [
+        "Enclosure",
+        "FP",
+        "PBS",
+        "IVP",
+        "MET",
+        "NHC",
+        "MEDILIGHT",
+        "RAC",
+        "EXPONENT",
+    ] {
         let _ = conn.execute(
             "INSERT OR IGNORE INTO SeriesNumber (Client, Series) VALUES (?1, 1)",
             params![client],
@@ -668,7 +678,7 @@ async fn get_app_deployment_config(
                 |r| r.get(0),
             )
             .unwrap_or_else(|_| {
-                "[\"Enclosure\",\"FP\",\"PBS\",\"NHC\",\"MET\",\"IVP\",\"MEDILIGHT\",\"RAC\"]"
+                "[\"Enclosure\",\"FP\",\"PBS\",\"NHC\",\"MET\",\"IVP\",\"MEDILIGHT\",\"RAC\",\"EXPONENT\"]"
                     .to_string()
             });
 

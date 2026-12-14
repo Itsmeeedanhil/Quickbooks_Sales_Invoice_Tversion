@@ -6,7 +6,8 @@ export type ClientId =
   | "MET"
   | "IVP"
   | "MEDILIGHT"
-  | "RAC";
+  | "RAC"
+  | "EXPONENT";
 
 export type FormType = "Sales Invoice" | "Delivery Receipt" | "Collection Receipt";
 
