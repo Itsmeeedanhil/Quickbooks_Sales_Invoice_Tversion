@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowLeft,
@@ -9,6 +9,7 @@ import {
   Database,
   Eye,
   FileText,
+  History,
   KeyRound,
   Layers,
   Loader2,
@@ -22,6 +23,8 @@ import {
   Search,
   ShieldAlert,
   Sparkles,
+  Trash2,
+  X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
@@ -29,21 +32,27 @@ import {
   ClientId,
   DbStatus,
   EditableDRLine,
+  ExponentTaxStatus,
   FormType,
   InvoiceData,
   LayoutOffsetsMap,
+  PrintHistoryEntry,
+  PrintHistorySnapshot,
   SignatoryData,
   TransferInventoryData,
 } from "./types";
 import {
+  deletePrintHistory,
   getAppDeploymentConfig,
   getClientConfig,
   getLayoutOffsets,
+  getPrintHistory,
   incrementSeriesNumber,
   resetQbPermission,
   saveAppDeploymentConfig,
   saveHistoryDr,
   saveLayoutOffsets,
+  savePrintHistory,
   searchDocument,
   updateAcNoAndDate,
   updateSeriesNumber,
@@ -51,6 +60,7 @@ import {
   verifyProgrammerPasscode,
 } from "./services/api";
 import {
+  formatCurrency,
   formatSeriesNumber,
   toInputDateValue,
 } from "./utils/amountToWords";
@@ -167,6 +177,8 @@ export function App() {
   const [lessEwt2, setLessEwt2] = useState<boolean>(false);
   const [lessEvat5, setLessEvat5] = useState<boolean>(false);
   const [manualEwtAmount, setManualEwtAmount] = useState<string>("");
+  const [exponentTaxStatus, setExponentTaxStatus] =
+    useState<ExponentTaxStatus>("Auto");
   const [isReprint, setIsReprint] = useState<boolean>(false);
   const [vatType, setVatType] = useState<"Inclusive" | "Exclusive">("Inclusive");
 
@@ -220,8 +232,16 @@ export function App() {
     text: string;
   } | null>(null);
 
+  // Print History State
+  const [printHistory, setPrintHistory] = useState<PrintHistoryEntry[]>([]);
+  const [historyClientFilter, setHistoryClientFilter] = useState<string>("ALL");
+  const [historySearchQuery, setHistorySearchQuery] = useState<string>("");
+  const isLoadedFromHistoryRef = useRef<boolean>(false);
+  const pendingHistoryRestoreRef = useRef<boolean>(false);
+
   // Native <dialog> refs
   const loadingDialogRef = useRef<HTMLDialogElement>(null);
+  const historyDialogRef = useRef<HTMLDialogElement>(null);
   const drEditDialogRef = useRef<HTMLDialogElement>(null);
   const progDialogRef = useRef<HTMLDialogElement>(null);
   const refInputRef = useRef<HTMLInputElement>(null);
@@ -231,7 +251,16 @@ export function App() {
   const currentClientMeta =
     CLIENTS.find((c) => c.id === client) || visibleClients[0] || CLIENTS[0];
 
-  // Load initial deployment configuration (enabled clients & default client)
+  const loadPrintHistory = useCallback(async () => {
+    try {
+      const entries = await getPrintHistory(null);
+      setPrintHistory(entries || []);
+    } catch {
+      // Ignore outside Tauri
+    }
+  }, []);
+
+  // Load initial deployment configuration (enabled clients & default client) + print history
   useEffect(() => {
     let mounted = true;
     async function initDeployment() {
@@ -245,12 +274,15 @@ export function App() {
       } catch {
         // Keep default if running outside Tauri
       }
+      if (mounted) {
+        loadPrintHistory();
+      }
     }
     initDeployment();
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [loadPrintHistory]);
 
   // Hidden Programmer Shortcut: Ctrl + Shift + F12 (or Ctrl + Alt + P)
   useEffect(() => {
@@ -354,27 +386,35 @@ export function App() {
   // Load client configuration when client changes
   useEffect(() => {
     let active = true;
+    const isRestoringHistory = pendingHistoryRestoreRef.current;
+    pendingHistoryRestoreRef.current = false;
+
     async function loadConfig() {
       try {
-        const defaultForm =
-          CLIENTS.find((c) => c.id === client)?.forms[0] || "Sales Invoice";
-        setFormType(defaultForm);
-        setEnableExpDate(client !== "MET");
-        setHasPreview(false);
-        setInvoices([]);
-        setTransfers([]);
+        if (!isRestoringHistory) {
+          const defaultForm =
+            CLIENTS.find((c) => c.id === client)?.forms[0] || "Sales Invoice";
+          setFormType(defaultForm);
+          setEnableExpDate(client !== "MET");
+          setHasPreview(false);
+          setInvoices([]);
+          setTransfers([]);
+          isLoadedFromHistoryRef.current = false;
+        }
 
         const cfg = await getClientConfig(client);
         if (!active) return;
 
         setSeriesNumber(cfg.seriesNumber);
-        setSeriesInputText(formatSeriesNumber(cfg.seriesNumber));
+        if (!isRestoringHistory) {
+          setSeriesInputText(formatSeriesNumber(cfg.seriesNumber));
+          setSignatory(cfg.signatory);
+        }
         setAcNo(cfg.acNo || "");
         setDateIssued(toInputDateValue(cfg.dateIssued));
-        setSignatory(cfg.signatory);
         setDbStatus(cfg.dbStatus);
 
-        if (client === "NHC") {
+        if (client === "NHC" && !isRestoringHistory) {
           setDrAddress(cfg.drDefaults.address || "");
           setDrTerms(cfg.drDefaults.terms || "");
           setDrStoreCode(cfg.drDefaults.storeCode || "");
@@ -607,6 +647,7 @@ export function App() {
       setInvoices(result.invoices);
       setTransfers(result.transfers);
       setDataSourceLabel(result.source);
+      isLoadedFromHistoryRef.current = false;
 
       // Load saved HistoryDRDetails if NHC Delivery Receipt
       if (client === "NHC" && formType === "Delivery Receipt") {
@@ -645,15 +686,78 @@ export function App() {
     }
   };
 
-  // Print Document & Auto-increment Series Number (Enclosure, FP, PBS, IVP)
+  // Print Document, Save to History & Auto-increment Series Number (Enclosure, FP, PBS, RAC, IVP)
   const handlePrintDocument = async () => {
     window.print();
+
+    // Save snapshot to local Print History
+    const inv = invoices[0];
+    const tr = transfers[0];
+    if (inv || tr) {
+      const refNum = inv?.refNumber || tr?.refNumber || refNumber.trim();
+      const custName =
+        (client === "MEDILIGHT" && businessStyle.trim() !== ""
+          ? businessStyle.trim()
+          : "") ||
+        (client === "NHC" && formType === "Delivery Receipt" && drCustomerName.trim() !== ""
+          ? drCustomerName.trim()
+          : "") ||
+        inv?.customerName ||
+        tr?.lines?.[0]?.siteDescription ||
+        "";
+      const txnDate = inv?.txnDate || tr?.txnDate || "";
+      const rawTotal =
+        inv?.totalAmount ||
+        inv?.balanceRemaining ||
+        inv?.subtotal ||
+        (tr?.lines || []).reduce((acc, l) => acc + (l.amount || 0), 0);
+
+      const snapshot: PrintHistorySnapshot = {
+        invoices,
+        transfers,
+        vatType,
+        note,
+        businessStyle,
+        lessEwt1,
+        lessEwt2,
+        lessEvat5,
+        manualEwtAmount,
+        exponentTaxStatus,
+        signatory,
+        seriesInputText,
+        drCustomerName,
+        drAddress,
+        drTerms,
+        drStoreCode,
+        drPoNumber,
+        drTin,
+        editableLines,
+      };
+
+      try {
+        await savePrintHistory({
+          client,
+          formType,
+          refNumber: refNum,
+          seriesNumber: supportsSeriesNumber ? seriesInputText : "",
+          customerName: custName,
+          txnDate,
+          totalAmount: rawTotal,
+          snapshotJson: JSON.stringify(snapshot),
+        });
+        loadPrintHistory();
+      } catch (err) {
+        console.warn("Failed to save print history:", err);
+      }
+    }
+
     if (
-      client === "Enclosure" ||
-      client === "FP" ||
-      client === "PBS" ||
-      client === "RAC" ||
-      client === "IVP"
+      !isLoadedFromHistoryRef.current &&
+      (client === "Enclosure" ||
+        client === "FP" ||
+        client === "PBS" ||
+        client === "RAC" ||
+        client === "IVP")
     ) {
       try {
         const next = await incrementSeriesNumber(client);
@@ -668,6 +772,95 @@ export function App() {
       }
     }
   };
+
+  // Load or Reprint a Print History Entry
+  const handleLoadHistoryEntry = (entry: PrintHistoryEntry) => {
+    try {
+      const snap: PrintHistorySnapshot = JSON.parse(entry.snapshotJson);
+      isLoadedFromHistoryRef.current = true;
+      if (entry.client !== client) {
+        pendingHistoryRestoreRef.current = true;
+        setClient(entry.client);
+      }
+      setFormType(entry.formType);
+      setRefNumber(entry.refNumber);
+      setInvoices(snap.invoices || []);
+      setTransfers(snap.transfers || []);
+      setVatType(snap.vatType || "Inclusive");
+      setNote(snap.note || "");
+      setBusinessStyle(snap.businessStyle || "");
+      setLessEwt1(Boolean(snap.lessEwt1));
+      setLessEwt2(Boolean(snap.lessEwt2));
+      setLessEvat5(Boolean(snap.lessEvat5));
+      setManualEwtAmount(snap.manualEwtAmount || "");
+      setExponentTaxStatus(snap.exponentTaxStatus || "Auto");
+      if (snap.signatory) setSignatory(snap.signatory);
+      if (snap.seriesInputText) setSeriesInputText(snap.seriesInputText);
+      setDrCustomerName(snap.drCustomerName || "");
+      setDrAddress(snap.drAddress || "");
+      setDrTerms(snap.drTerms || "");
+      setDrStoreCode(snap.drStoreCode || "");
+      setDrPoNumber(snap.drPoNumber || "");
+      setDrTin(snap.drTin || "");
+      setEditableLines(snap.editableLines || []);
+      setDataSourceLabel(`Print History (${entry.printedAt})`);
+      setHasPreview(true);
+      historyDialogRef.current?.close();
+      showToast(
+        "info",
+        `Loaded ${entry.client} ${entry.formType} (Ref #${entry.refNumber}) from Print History.`
+      );
+    } catch (err) {
+      showToast("error", `Failed to load history snapshot: ${String(err)}`);
+    }
+  };
+
+  const handleReprintHistoryEntry = (entry: PrintHistoryEntry) => {
+    handleLoadHistoryEntry(entry);
+    setTimeout(() => {
+      window.print();
+    }, 180);
+  };
+
+  const handleDeleteHistoryEntry = async (id: number) => {
+    try {
+      await deletePrintHistory(id);
+      setPrintHistory((prev) => prev.filter((item) => item.id !== id));
+    } catch (err) {
+      showToast("error", `Failed to delete history entry: ${String(err)}`);
+    }
+  };
+
+  const openHistoryModal = () => {
+    setHistoryClientFilter(visibleClients.length === 1 ? client : "ALL");
+    setHistorySearchQuery("");
+    loadPrintHistory();
+    historyDialogRef.current?.showModal();
+  };
+
+  const filteredPrintHistory = useMemo(() => {
+    const q = historySearchQuery.trim().toLowerCase();
+    return printHistory.filter((item) => {
+      if (
+        visibleClients.length === 1 &&
+        item.client !== visibleClients[0].id
+      ) {
+        return false;
+      }
+      if (historyClientFilter !== "ALL" && item.client !== historyClientFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        item.refNumber.toLowerCase().includes(q) ||
+        item.customerName.toLowerCase().includes(q) ||
+        item.seriesNumber.toLowerCase().includes(q) ||
+        item.txnDate.toLowerCase().includes(q) ||
+        item.client.toLowerCase().includes(q) ||
+        item.formType.toLowerCase().includes(q)
+      );
+    });
+  }, [printHistory, historyClientFilter, historySearchQuery, visibleClients]);
 
   // Handle NHC Delivery Receipt Edit Options Dialog Close
   const handleDrEditDialogClose = () => {
@@ -772,6 +965,15 @@ export function App() {
         </div>
 
         <div className="topbar-right">
+          <button
+            type="button"
+            className="btn-topbar"
+            onClick={openHistoryModal}
+            title="View, load, or reprint previously printed documents"
+          >
+            <History size={15} />
+            History ({printHistory.filter((h) => visibleClients.some((vc) => vc.id === h.client)).length})
+          </button>
           <div className="db-pill" title={dbStatus.accdbPath}>
             <Database size={14} />
             <span>
@@ -1439,7 +1641,7 @@ export function App() {
                         <label htmlFor={`${baseId}-ewt2`}>Less EWT (2%) ?</label>
                       </div>
 
-                      {client === "MEDILIGHT" && (
+                      {(client === "MEDILIGHT" || client === "EXPONENT") && (
                         <div className="checkbox-row">
                           <input
                             id={`${baseId}-evat5`}
@@ -1448,7 +1650,11 @@ export function App() {
                             checked={lessEvat5}
                             onChange={(e) => setLessEvat5(e.target.checked)}
                           />
-                          <label htmlFor={`${baseId}-evat5`}>Less E-VAT (5%) ?</label>
+                          <label htmlFor={`${baseId}-evat5`}>
+                            {client === "EXPONENT"
+                              ? "Less Gov't Tax (5%) ?"
+                              : "Less E-VAT (5%) ?"}
+                          </label>
                         </div>
                       )}
 
@@ -1518,6 +1724,47 @@ export function App() {
                     </div>
                   </div>
                 </fieldset>
+
+                {client === "EXPONENT" && (
+                  <fieldset className="control-fieldset">
+                    <legend className="field-label">Tax Status (VATABLE / ZERO RATED):</legend>
+                    <div className="radio-group">
+                      <div className="radio-item">
+                        <input
+                          id={`${baseId}-exp-tax-auto`}
+                          type="radio"
+                          name="exponentTaxStatus"
+                          value="Auto"
+                          checked={exponentTaxStatus === "Auto"}
+                          onChange={() => setExponentTaxStatus("Auto")}
+                        />
+                        <label htmlFor={`${baseId}-exp-tax-auto`}>Auto</label>
+                      </div>
+                      <div className="radio-item">
+                        <input
+                          id={`${baseId}-exp-tax-vat`}
+                          type="radio"
+                          name="exponentTaxStatus"
+                          value="VATABLE"
+                          checked={exponentTaxStatus === "VATABLE"}
+                          onChange={() => setExponentTaxStatus("VATABLE")}
+                        />
+                        <label htmlFor={`${baseId}-exp-tax-vat`}>VATABLE</label>
+                      </div>
+                      <div className="radio-item">
+                        <input
+                          id={`${baseId}-exp-tax-zero`}
+                          type="radio"
+                          name="exponentTaxStatus"
+                          value="ZERO RATED"
+                          checked={exponentTaxStatus === "ZERO RATED"}
+                          onChange={() => setExponentTaxStatus("ZERO RATED")}
+                        />
+                        <label htmlFor={`${baseId}-exp-tax-zero`}>ZERO RATED</label>
+                      </div>
+                    </div>
+                  </fieldset>
+                )}
               </>
             )}
           </section>
@@ -1695,8 +1942,13 @@ export function App() {
                 enableExpDate={enableExpDate}
                 lessEwt1={lessEwt1}
                 lessEwt2={lessEwt2}
-                lessEvat5={client === "MEDILIGHT" ? lessEvat5 : false}
+                lessEvat5={
+                  client === "MEDILIGHT" || client === "EXPONENT"
+                    ? lessEvat5
+                    : false
+                }
                 manualEwtAmount={manualEwtAmount}
+                exponentTaxStatus={exponentTaxStatus}
                 isReprint={isReprint}
                 seriesNumberText={seriesInputText}
                 signatory={signatory}
@@ -1756,6 +2008,145 @@ export function App() {
             ) : null}{" "}
             from QuickBooks Desktop. Please wait...
           </p>
+        </div>
+      </dialog>
+
+      {/* NATIVE MODAL DIALOG 0B: Print History */}
+      <dialog
+        ref={historyDialogRef}
+        aria-labelledby={`${baseId}-history-dialog-title`}
+        className="history-dialog no-print"
+        {...({ closedby: "any" } as Record<string, string>)}
+      >
+        <div className="history-header">
+          <div>
+            <h1 id={`${baseId}-history-dialog-title`} className="dialog-title">
+              <History size={18} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />
+              Print History
+            </h1>
+            <p className="dialog-body">
+              View, load, or reprint previously printed invoices and receipts.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn-icon"
+            aria-label="Close print history"
+            onClick={() => historyDialogRef.current?.close()}
+          >
+            <X size={16} />
+          </button>
+        </div>
+
+        <div className="history-filters">
+          {visibleClients.length > 1 && (
+            <select
+              aria-label="Filter history by client"
+              className="form-control history-client-select"
+              value={historyClientFilter}
+              onChange={(e) => setHistoryClientFilter(e.target.value)}
+            >
+              <option value="ALL">All Clients ({printHistory.length})</option>
+              {visibleClients.map((c) => {
+                const count = printHistory.filter((h) => h.client === c.id).length;
+                return (
+                  <option key={c.id} value={c.id}>
+                    {c.label} ({count})
+                  </option>
+                );
+              })}
+            </select>
+          )}
+          <input
+            type="search"
+            aria-label="Search print history"
+            placeholder="Search Ref #, Customer, Date, Series #..."
+            className="form-control"
+            value={historySearchQuery}
+            onChange={(e) => setHistorySearchQuery(e.target.value)}
+          />
+        </div>
+
+        <div className="history-table-scroll">
+          {filteredPrintHistory.length === 0 ? (
+            <div className="history-empty">
+              <FileText size={28} />
+              <p>No printed documents saved in history yet.</p>
+            </div>
+          ) : (
+            <table className="history-table">
+              <thead>
+                <tr>
+                  <th scope="col">Printed At</th>
+                  <th scope="col">Client</th>
+                  <th scope="col">Form</th>
+                  <th scope="col">Ref #</th>
+                  <th scope="col">Date</th>
+                  <th scope="col">Customer</th>
+                  <th scope="col" className="num-col">Amount</th>
+                  <th scope="col" className="act-col">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredPrintHistory.map((item) => (
+                  <tr key={item.id}>
+                    <td className="mono-cell">{item.printedAt}</td>
+                    <td><strong>{item.client}</strong></td>
+                    <td>{item.formType}</td>
+                    <td className="mono-cell">{item.refNumber}</td>
+                    <td className="mono-cell">{item.txnDate}</td>
+                    <td className="cust-cell" title={item.customerName}>
+                      {item.customerName}
+                    </td>
+                    <td className="num-col mono-cell">
+                      {formatCurrency(item.totalAmount)}
+                    </td>
+                    <td className="act-col">
+                      <div className="history-row-actions">
+                        <button
+                          type="button"
+                          className="btn-secondary btn-xs"
+                          onClick={() => handleLoadHistoryEntry(item)}
+                        >
+                          <Eye size={13} />
+                          Load
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-primary btn-xs"
+                          onClick={() => handleReprintHistoryEntry(item)}
+                        >
+                          <Printer size={13} />
+                          Reprint
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-danger-icon"
+                          aria-label={`Delete history entry ${item.refNumber}`}
+                          onClick={() => handleDeleteHistoryEntry(item.id)}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+
+        <div className="history-footer">
+          <span>
+            Showing <strong>{filteredPrintHistory.length}</strong> record(s)
+          </span>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => historyDialogRef.current?.close()}
+          >
+            Close
+          </button>
         </div>
       </dialog>
 

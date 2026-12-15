@@ -164,6 +164,21 @@ pub struct AppDeploymentConfig {
     pub default_client: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrintHistoryEntry {
+    pub id: i64,
+    pub client: String,
+    pub form_type: String,
+    pub ref_number: String,
+    pub series_number: String,
+    pub customer_name: String,
+    pub txn_date: String,
+    pub total_amount: f64,
+    pub snapshot_json: String,
+    pub printed_at: String,
+}
+
 /// Resolves the runtime data directory OUTSIDE `src-tauri/` in development,
 /// and inside `%LOCALAPPDATA%\CustomQBSI` when installed on a client PC so
 /// database and log writes never fail due to Program Files permissions.
@@ -246,6 +261,18 @@ fn init_sqlite_schema(conn: &Connection) -> Result<(), String> {
         CREATE TABLE IF NOT EXISTS LayoutOffsets (
             LayoutKey TEXT PRIMARY KEY,
             OffsetsJson TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE TABLE IF NOT EXISTS PrintHistory (
+            ID INTEGER PRIMARY KEY AUTOINCREMENT,
+            Client TEXT NOT NULL,
+            FormType TEXT NOT NULL,
+            RefNumber TEXT NOT NULL,
+            SeriesNumber TEXT NOT NULL DEFAULT '',
+            CustomerName TEXT NOT NULL DEFAULT '',
+            TxnDate TEXT NOT NULL DEFAULT '',
+            TotalAmount REAL NOT NULL DEFAULT 0,
+            SnapshotJson TEXT NOT NULL,
+            PrintedAt TEXT NOT NULL
         );
         ",
     )
@@ -867,6 +894,148 @@ async fn save_layout_offsets(
     .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn save_print_history(
+    state: tauri::State<'_, Arc<AppState>>,
+    client: String,
+    form_type: String,
+    ref_number: String,
+    series_number: String,
+    customer_name: String,
+    txn_date: String,
+    total_amount: f64,
+    snapshot_json: String,
+) -> Result<PrintHistoryEntry, String> {
+    let state_arc = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let printed_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let _guard = state_arc.db_mutex.lock().map_err(|e| e.to_string())?;
+        let conn = Connection::open(&state_arc.sqlite_path).map_err(|e| e.to_string())?;
+
+        conn.execute(
+            "INSERT INTO PrintHistory (Client, FormType, RefNumber, SeriesNumber, CustomerName, TxnDate, TotalAmount, SnapshotJson, PrintedAt)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                client,
+                form_type,
+                ref_number,
+                series_number,
+                customer_name,
+                txn_date,
+                total_amount,
+                snapshot_json,
+                printed_at
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let id = conn.last_insert_rowid();
+        Ok(PrintHistoryEntry {
+            id,
+            client,
+            form_type,
+            ref_number,
+            series_number,
+            customer_name,
+            txn_date,
+            total_amount,
+            snapshot_json,
+            printed_at,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn get_print_history(
+    state: tauri::State<'_, Arc<AppState>>,
+    client: Option<String>,
+) -> Result<Vec<PrintHistoryEntry>, String> {
+    let state_arc = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = state_arc.db_mutex.lock().map_err(|e| e.to_string())?;
+        let conn = Connection::open(&state_arc.sqlite_path).map_err(|e| e.to_string())?;
+
+        let mut results = Vec::new();
+        if let Some(c) = client.filter(|s| !s.trim().is_empty()) {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT ID, Client, FormType, RefNumber, SeriesNumber, CustomerName, TxnDate, TotalAmount, SnapshotJson, PrintedAt
+                     FROM PrintHistory WHERE Client = ?1 ORDER BY ID DESC LIMIT 500",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![c], |r| {
+                    Ok(PrintHistoryEntry {
+                        id: r.get(0)?,
+                        client: r.get(1)?,
+                        form_type: r.get(2)?,
+                        ref_number: r.get(3)?,
+                        series_number: r.get(4)?,
+                        customer_name: r.get(5)?,
+                        txn_date: r.get(6)?,
+                        total_amount: r.get(7)?,
+                        snapshot_json: r.get(8)?,
+                        printed_at: r.get(9)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows.flatten() {
+                results.push(row);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT ID, Client, FormType, RefNumber, SeriesNumber, CustomerName, TxnDate, TotalAmount, SnapshotJson, PrintedAt
+                     FROM PrintHistory ORDER BY ID DESC LIMIT 500",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(PrintHistoryEntry {
+                        id: r.get(0)?,
+                        client: r.get(1)?,
+                        form_type: r.get(2)?,
+                        ref_number: r.get(3)?,
+                        series_number: r.get(4)?,
+                        customer_name: r.get(5)?,
+                        txn_date: r.get(6)?,
+                        total_amount: r.get(7)?,
+                        snapshot_json: r.get(8)?,
+                        printed_at: r.get(9)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows.flatten() {
+                results.push(row);
+            }
+        }
+
+        Ok(results)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn delete_print_history(
+    state: tauri::State<'_, Arc<AppState>>,
+    id: i64,
+) -> Result<(), String> {
+    let state_arc = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = state_arc.db_mutex.lock().map_err(|e| e.to_string())?;
+        let conn = Connection::open(&state_arc.sqlite_path).map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM PrintHistory WHERE ID = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let appdata_dir = resolve_appdata_dir();
@@ -899,6 +1068,9 @@ pub fn run() {
             save_app_deployment_config,
             get_layout_offsets,
             save_layout_offsets,
+            save_print_history,
+            get_print_history,
+            delete_print_history,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -2,6 +2,7 @@ import React from "react";
 import {
   ClientId,
   EditableDRLine,
+  ExponentTaxStatus,
   FormType,
   InvoiceData,
   LayoutOffsetsMap,
@@ -33,6 +34,7 @@ export interface PreviewProps {
   lessEwt2: boolean;
   lessEvat5: boolean;
   manualEwtAmount: string;
+  exponentTaxStatus: ExponentTaxStatus;
   isReprint: boolean;
   seriesNumberText: string;
   signatory: SignatoryData;
@@ -293,6 +295,7 @@ export const InvoiceCanvasPreview: React.FC<PreviewProps> = (props) => {
     lessEwt2,
     lessEvat5,
     manualEwtAmount,
+    exponentTaxStatus,
     isReprint,
     seriesNumberText,
     signatory,
@@ -2516,16 +2519,33 @@ export const InvoiceCanvasPreview: React.FC<PreviewProps> = (props) => {
       };
     });
 
+    const autoIsZeroRated =
+      zeroRatedSalesTotal > 0 ||
+      (inv.taxesName || "").toLowerCase().includes("zero") ||
+      (inv.salesTaxTotal === 0 &&
+        rawItems.length > 0 &&
+        rawItems.every((li) => (li.taxesName || "").toLowerCase().includes("zero")));
+
+    const isZeroRated =
+      exponentTaxStatus === "ZERO RATED"
+        ? true
+        : exponentTaxStatus === "VATABLE"
+        ? false
+        : autoIsZeroRated;
+    const taxStatusLabel = isZeroRated ? "ZERO RATED" : "VATABLE";
+
     const amountNetVat =
       inv.subtotal > 0
         ? inv.subtotal
-        : rows.reduce((sum, r) => sum + r.rawAmount, 0) / (vatType === "Inclusive" ? 1.12 : 1);
-    const totalVat =
-      inv.salesTaxTotal > 0
-        ? inv.salesTaxTotal
-        : amountNetVat > 0 && zeroRatedSalesTotal === 0 && vatExemptSalesTotal === 0
-        ? +(amountNetVat * 0.12).toFixed(2)
-        : 0;
+        : rows.reduce((sum, r) => sum + r.rawAmount, 0) /
+          (vatType === "Inclusive" && !isZeroRated ? 1.12 : 1);
+    const totalVat = isZeroRated
+      ? 0
+      : inv.salesTaxTotal > 0
+      ? inv.salesTaxTotal
+      : amountNetVat > 0 && vatExemptSalesTotal === 0
+      ? +(amountNetVat * 0.12).toFixed(2)
+      : 0;
     const totalSalesInclusive = amountNetVat + totalVat;
 
     let ewtAmount = 0;
@@ -2538,7 +2558,9 @@ export const InvoiceCanvasPreview: React.FC<PreviewProps> = (props) => {
       ewtAmount = +(amountNetVat * 0.02).toFixed(2);
     }
 
-    const totalAmountDue = totalSalesInclusive - ewtAmount;
+    const govTax5Amount = lessEvat5 ? +(amountNetVat * 0.05).toFixed(2) : 0;
+    const totalWithholdingTax = +(ewtAmount + govTax5Amount).toFixed(2);
+    const totalAmountDue = totalSalesInclusive - totalWithholdingTax;
 
     return (
       <div
@@ -2607,6 +2629,24 @@ export const InvoiceCanvasPreview: React.FC<PreviewProps> = (props) => {
             {...dragCommon}
           >
             {deliverAddress || billAddress}
+          </DraggableField>
+
+          {/* TAX STATUS STAMP (VATABLE / ZERO RATED) inside bottom-right of DELIVER TO box */}
+          <DraggableField
+            fieldKey="taxStatus"
+            label="Tax Status (VATABLE / ZERO RATED)"
+            baseLeft={612}
+            baseTop={201}
+            width={185}
+            style={{
+              textAlign: "center",
+              fontSize: "14pt",
+              fontWeight: 700,
+              letterSpacing: "0.06em",
+            }}
+            {...dragCommon}
+          >
+            {taxStatusLabel}
           </DraggableField>
 
           {/* METADATA ROW: DATE, P.O. REFERENCE, TERMS OF PAYMENT, ACCOUNT EXECUTIVE */}
@@ -2701,13 +2741,17 @@ export const InvoiceCanvasPreview: React.FC<PreviewProps> = (props) => {
             {...dragCommon}
           >
             <div style={{ height: 21, display: "flex", alignItems: "center", justifyContent: "flex-end" }}>
-              {amountNetVat > 0 ? formatCurrency(amountNetVat) : ""}
+              {!isZeroRated && amountNetVat > 0 ? formatCurrency(amountNetVat) : ""}
             </div>
             <div style={{ height: 21, display: "flex", alignItems: "center", justifyContent: "flex-end" }}>
-              {totalVat > 0 ? formatCurrency(totalVat) : ""}
+              {!isZeroRated && totalVat > 0 ? formatCurrency(totalVat) : ""}
             </div>
             <div style={{ height: 21, display: "flex", alignItems: "center", justifyContent: "flex-end" }}>
-              {zeroRatedSalesTotal > 0 ? formatCurrency(zeroRatedSalesTotal) : ""}
+              {isZeroRated && amountNetVat > 0
+                ? formatCurrency(amountNetVat)
+                : zeroRatedSalesTotal > 0
+                ? formatCurrency(zeroRatedSalesTotal)
+                : ""}
             </div>
             <div style={{ height: 21, display: "flex", alignItems: "center", justifyContent: "flex-end" }}>
               {vatExemptSalesTotal > 0 ? formatCurrency(vatExemptSalesTotal) : ""}
@@ -2742,9 +2786,9 @@ export const InvoiceCanvasPreview: React.FC<PreviewProps> = (props) => {
             <div style={{ height: 20.7, display: "flex", alignItems: "center", justifyContent: "flex-end" }}>
               {totalVat > 0 ? formatCurrency(totalVat) : ""}
             </div>
-            {/* Row 6: Less: Withholding Tax */}
+            {/* Row 6: Less: Withholding Tax (EWT + 5% Gov't Tax) */}
             <div style={{ height: 20.7, display: "flex", alignItems: "center", justifyContent: "flex-end" }}>
-              {ewtAmount > 0 ? formatCurrency(ewtAmount) : ""}
+              {totalWithholdingTax > 0 ? formatCurrency(totalWithholdingTax) : ""}
             </div>
             {/* Row 7: TOTAL AMOUNT DUE */}
             <div

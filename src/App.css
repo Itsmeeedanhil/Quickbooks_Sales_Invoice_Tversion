@@ -695,6 +695,134 @@ dialog::backdrop {
   text-align: center;
 }
 
+.history-dialog {
+  max-width: 960px;
+  width: 94%;
+  max-height: 86vh;
+  padding: 18px 20px;
+}
+
+.history-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.history-filters {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.history-client-select {
+  max-width: 210px;
+  flex-shrink: 0;
+}
+
+.history-table-scroll {
+  overflow: auto;
+  max-height: 54vh;
+  border: 1px solid var(--qbsi-border);
+  border-radius: 8px;
+}
+
+.history-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.8rem;
+}
+
+.history-table thead th {
+  position: sticky;
+  top: 0;
+  background-color: #f1f5f9;
+  border-bottom: 1px solid var(--qbsi-border);
+  padding: 8px 10px;
+  text-align: left;
+  font-weight: 700;
+  color: var(--qbsi-text-muted);
+  white-space: nowrap;
+}
+
+.history-table tbody td {
+  padding: 7px 10px;
+  border-bottom: 1px solid #e2e8f0;
+  vertical-align: middle;
+}
+
+.history-table tbody tr:hover {
+  background-color: #f8fafc;
+}
+
+.history-table .num-col {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.history-table .act-col {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.history-table .mono-cell {
+  font-family: "Consolas", "Courier New", monospace;
+  white-space: nowrap;
+}
+
+.history-table .cust-cell {
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.history-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.btn-xs {
+  padding: 4px 8px;
+  font-size: 0.74rem;
+}
+
+.btn-danger-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  border: 1px solid #fecaca;
+  background-color: #fef2f2;
+  color: var(--qbsi-danger);
+  cursor: pointer;
+}
+
+.btn-danger-icon:hover {
+  background-color: #fee2e2;
+}
+
+.history-empty {
+  padding: 40px 16px;
+  text-align: center;
+  color: var(--qbsi-text-muted);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.history-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.82rem;
+  color: var(--qbsi-text-muted);
+}
+
 .loading-dialog-body {
   display: flex;
   flex-direction: column;

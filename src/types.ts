@@ -11,6 +11,8 @@ export type ClientId =
 
 export type FormType = "Sales Invoice" | "Delivery Receipt" | "Collection Receipt";
 
+export type ExponentTaxStatus = "Auto" | "VATABLE" | "ZERO RATED";
+
 export interface InvoiceLineItem {
   quantity: number;
   description: string;
@@ -153,5 +155,40 @@ export interface FieldOffset {
 }
 
 export type LayoutOffsetsMap = Record<string, FieldOffset>;
+
+export interface PrintHistorySnapshot {
+  invoices: InvoiceData[];
+  transfers: TransferInventoryData[];
+  vatType: "Inclusive" | "Exclusive";
+  note: string;
+  businessStyle: string;
+  lessEwt1: boolean;
+  lessEwt2: boolean;
+  lessEvat5: boolean;
+  manualEwtAmount: string;
+  exponentTaxStatus: ExponentTaxStatus;
+  signatory: SignatoryData;
+  seriesInputText: string;
+  drCustomerName: string;
+  drAddress: string;
+  drTerms: string;
+  drStoreCode: string;
+  drPoNumber: string;
+  drTin: string;
+  editableLines: EditableDRLine[];
+}
+
+export interface PrintHistoryEntry {
+  id: number;
+  client: ClientId;
+  formType: FormType;
+  refNumber: string;
+  seriesNumber: string;
+  customerName: string;
+  txnDate: string;
+  totalAmount: number;
+  snapshotJson: string;
+  printedAt: string;
+}
 
 

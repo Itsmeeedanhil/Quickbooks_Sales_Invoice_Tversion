@@ -7,6 +7,7 @@ import {
   FormType,
   HistoryDRDetails,
   LayoutOffsetsMap,
+  PrintHistoryEntry,
   SignatoryData,
 } from "../types";
 
@@ -93,4 +94,29 @@ export async function saveLayoutOffsets(
     layoutKey,
     offsetsJson: JSON.stringify(offsets),
   });
+}
+
+export async function savePrintHistory(params: {
+  client: ClientId;
+  formType: FormType;
+  refNumber: string;
+  seriesNumber: string;
+  customerName: string;
+  txnDate: string;
+  totalAmount: number;
+  snapshotJson: string;
+}): Promise<PrintHistoryEntry> {
+  return await invoke<PrintHistoryEntry>("save_print_history", params);
+}
+
+export async function getPrintHistory(
+  client?: ClientId | null
+): Promise<PrintHistoryEntry[]> {
+  return await invoke<PrintHistoryEntry[]>("get_print_history", {
+    client: client || null,
+  });
+}
+
+export async function deletePrintHistory(id: number): Promise<void> {
+  await invoke("delete_print_history", { id });
 }
